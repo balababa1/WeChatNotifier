@@ -1,13 +1,13 @@
 {
-  "version": "0.3.3",
+  "version": "0.3.4",
   "installers": [
-    "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.3/WeChatNotifier_Setup_v0.3.3.exe",
-    "https://gh-proxy.com/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.3/WeChatNotifier_Setup_v0.3.3.exe",
-    "https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.3/WeChatNotifier_Setup_v0.3.3.exe"
+    "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.4/WeChatNotifier_Setup_v0.3.4.exe",
+    "https://gh-proxy.com/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.4/WeChatNotifier_Setup_v0.3.4.exe",
+    "https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.4/WeChatNotifier_Setup_v0.3.4.exe"
   ],
-  "installer": "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.3/WeChatNotifier_Setup_v0.3.3.exe",
-  "sha256": "83daca0012b9df93ce346226ddfeacc23246d850ff424e92b23c488a0dc5f10d",
-  "size": 13137370,
+  "installer": "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.4/WeChatNotifier_Setup_v0.3.4.exe",
+  "sha256": "ebd64a4ad7864d136bcbe525f7c7c21741e744cd1c3264b230c84c5b511d83bd",
+  "size": 13142245,
   "url": "https://pan.quark.cn/s/14de3441a9de",
   "github": "https://github.com/balababa1/WeChatNotifier"
 }

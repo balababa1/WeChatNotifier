@@ -1,4 +1,4 @@
-﻿"""
+"""
 微信消息通知器 - CMD控制台版
 v0.3.0: 弹窗黑框根治（E2 四项：画布外扩 46→26、阴影 (6,10,0.05)、双层贴图改
         内层全透明单贴图、画布最外 10px 线性渐隐）；面板几何 400×480→440×560；
@@ -30,7 +30,7 @@ LOG_FILE      = DATA_DIR / "debug.log"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 
 # ── 常量 ──
-VERSION      = "v0.3.2"
+VERSION      = "v0.3.4"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
 # 远端版本清单：先试 raw（国内多被 QoS 阻断，失败即切 api），再试 api.github.com
@@ -359,7 +359,10 @@ def _write_vbs():
     exe_path = sys.executable if getattr(sys, "frozen", False) else Path(__file__).resolve()
     vbs_content = f'''Set WshShell = CreateObject("WScript.Shell")
 WshShell.Run """{exe_path}"" --background", 0, False'''
-    _get_vbs_path().write_text(vbs_content, encoding="ascii")
+    # 编码必须用 utf-16（带 BOM）：WScript 读 .vbs 时按文件头判断编码，
+    # 有 BOM 的 UTF-16 能正确解析中文；ascii/utf-8 在路径含中文时会抛
+    # UnicodeEncodeError（ascii）或写出乱码路径（utf-8 无 BOM）。
+    _get_vbs_path().write_text(vbs_content, encoding="utf-16")
     return _get_vbs_path()
 
 def _clean_registry_auto_start():
@@ -1180,6 +1183,32 @@ def _render_redpacket_text(w, h, s, title, body):
     return img
 
 
+# 检测更新弹窗的固定面板色：不抓屏、不随桌面壁纸变化，取原玻璃底实测均值作基调
+PANEL_SOLID = (62, 66, 73)
+
+
+def _render_toast_bg_solid(w, h, s):
+    """固定色面板底（不抓屏）：竖直微渐变 + 同一套阴影/描边/高光。返回 (canvas, P)。"""
+    from PIL import Image
+    shadow, overlay, mask = _toast_static(w, h, s)
+    P = int(GLASS_PAD * s)
+    CW, CH = w + 2 * P, h + 2 * P
+    top = tuple(max(0, min(255, int(round(v * 1.045)))) for v in PANEL_SOLID)
+    bot = tuple(max(0, min(255, int(round(v * 0.945)))) for v in PANEL_SOLID)
+    grad = Image.new("RGB", (1, CH))
+    for y in range(CH):
+        t = y / float(max(1, CH - 1))
+        grad.putpixel((0, y), tuple(int(round(top[i] + (bot[i] - top[i]) * t))
+                                    for i in range(3)))
+    glass = grad.resize((CW, CH), Image.BILINEAR)
+    canvas = shadow.copy()
+    g_rgba = glass.convert("RGBA")
+    g_rgba.putalpha(mask)
+    canvas.alpha_composite(g_rgba)
+    canvas.alpha_composite(overlay)
+    return canvas, P
+
+
 def _compose(bg, layer):
     """静态底图 + 内容层合成（copy 避免污染缓存）。
 
@@ -1934,18 +1963,17 @@ def _is_new_msg(prev, msg, cur_u):
     prev : 上一轮记录 {"m": 消息文本, "u": 未读数}，兼容旧格式字符串 / None
     msg  : 本轮消息文本
     cur_u: 本轮未读数（无未读为 -1）
-    判据 : 消息文本变化 或 未读数增加；未读数未知（旧记录/首次见到）时只认文本变化。
-    注意 : 不使用会话时间标签——微信会话列表的时间标签会随时间自然演化
-           （"19:07"→"昨天 19:07"→"09/22"），纳入比较会造成周期性误弹，
-           而"未读数增加"已能覆盖同一文案的重复消息。
+    判据 : 首次见到该会话时若有未读则弹一次建基准；以后仅认未读数增加。
+    理由 : 微信会话列表里己方发出的预览固定带「我:」前缀，文本变化无法区分
+           "对方发来"与"自己发出"；而未读标签只会在收到新消息时上涨，
+           是区分收发方向的唯一可靠信号。
+           注意 : 不能一上来就拒收 prev_u is None 的情况——否则首次启动时
+           的第一条消息永远不会弹（prev_u=None 时恒返 False）。
     """
-    if isinstance(prev, dict):
-        prev_m, prev_u = prev.get("m"), prev.get("u")
-    elif isinstance(prev, str):
-        prev_m, prev_u = _legacy_msg_text(prev), None
-    else:
-        prev_m, prev_u = prev, None
-    return (prev_m != msg) or (prev_u is not None and cur_u > prev_u)
+    prev_u = prev.get("u") if isinstance(prev, dict) else None
+    if prev_u is None:
+        return cur_u >= 1
+    return cur_u > prev_u
 
 
 # ── 会话列表控件缓存 ──
@@ -2299,21 +2327,159 @@ FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 NOTIFY_FILTER = 0x0001 | 0x0002 | 0x0008 | 0x0010   # 文件名/目录名/大小/最后写入
 
 
-def _find_db_storage():
-    r"""定位微信 db_storage: 用户目录 Documents\xwechat_files\<wxid>\db_storage"""
+def _db_storage_candidates(base):
+    """在给定 xwechat_files 根下，找同时含 db_storage\\session 与 db_storage\\message 的 wxid 目录"""
+    out = []
     try:
-        base = Path.home() / "Documents" / "xwechat_files"
-        if not base.exists():
-            return None
-        cands = [d for d in base.iterdir()
-                 if (d / "db_storage" / "session").is_dir() and (d / "db_storage" / "message").is_dir()]
-        if not cands:
-            return None
-        cands.sort(key=lambda d: (d / "db_storage").stat().st_mtime, reverse=True)
-        return cands[0] / "db_storage"
+        if not base or not Path(base).is_dir():
+            return out
+        for d in Path(base).iterdir():
+            try:
+                if (d / "db_storage" / "session").is_dir() and (d / "db_storage" / "message").is_dir():
+                    out.append(d)
+            except Exception:
+                continue
     except Exception as e:
-        logd(f"[唤醒] 定位 db_storage 失败: {e!r}")
+        logd(f"[唤醒] 枚举候选失败 {base}: {e!r}")
+    return out
+
+
+# 兜底扫盘时跳过的重量级/无关目录（按小写名比较）
+_SCAN_SKIP = {
+    "windows", "program files", "program files (x86)", "programdata",
+    "appdata", "$recycle.bin", "system volume information", "recovery",
+    "node_modules", ".git", ".svn", "$windows.~bt", "$windows.~ws",
+    "perflogs", "msocache",
+}
+
+
+def _scan_xwechat_roots(max_depth=3, max_dirs=50000, budget_sec=5.0):
+    """受限 BFS：微信允许把数据放到任意盘任意路径（实测存在 D:\\新建文件夹\\新建文件夹\\xwechat_files），
+    标准路径探测不到时按目录名兜底。深度 / 目录数 / 耗时三重上限，命中即停，避免拖慢启动。
+    实测本机 D 盘全深度 3 扫 19944 个目录仅 0.3s，故 50000 上限足以覆盖且仍在亚秒级。"""
+    found = []
+    t0 = time.time()
+    seen = 0
+    try:
+        queue = []
+        for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            r = f"{ch}:\\"
+            if os.path.isdir(r):
+                queue.append((r, 0))
+        if not queue:
+            return found
+        idx = 0
+        while idx < len(queue):
+            cur, depth = queue[idx]
+            idx += 1
+            if depth > max_depth:
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        seen += 1
+                        if seen > max_dirs or time.time() - t0 > budget_sec:
+                            logd(f"[唤醒] 扫描预算用尽（已扫 {seen} 个目录 / {time.time() - t0:.1f}s）")
+                            return found
+                        try:
+                            if not e.is_dir(follow_symlinks=False):
+                                continue
+                        except Exception:
+                            continue
+                        low = e.name.lower()
+                        if low == "xwechat_files":
+                            found.append(Path(e.path))
+                            return found          # 命中即停：一份微信数据只会有一个活动库
+                        if low in _SCAN_SKIP:
+                            continue
+                        if depth + 1 <= max_depth:
+                            queue.append((e.path, depth + 1))
+            except Exception:
+                continue
+    except Exception as e:
+        logd(f"[唤醒] 扫描 xwechat_files 异常: {e!r}")
+    return found
+
+
+def _find_db_storage():
+    r"""定位微信 db_storage（多来源探测，任一命中即返回）:
+      0. settings.json 的 wechat_db_root —— 手动指定，优先级最高
+      1. %USERPROFILE%\Documents\xwechat_files —— 微信默认
+      2. %USERPROFILE%\OneDrive\Documents\xwechat_files —— 文档被 OneDrive 接管
+      3. 注册表 HKCU\Software\Tencent\WeChat\FileSavePath
+      4. 各固定盘受限 BFS 兜底按名找 xwechat_files —— 微信 4.x 允许自定义存储路径，
+         实测朋友机为 D:\新建文件夹\新建文件夹\xwechat_files，1~3 全部落空，
+         导致监听线程从未启动、全程退化为 120 秒兜底扫描。
+    命中后按 db_storage 的 mtime 降序取最新一个。
+    注意：正式版（DEBUG_LOG=False）也必须能看到结果，故此函数用 log 而非 logd。
+    """
+    home = Path.home()
+    roots = []
+
+    # 0. 手动指定：可以是 xwechat_files 根，也可以直接是 db_storage
+    try:
+        manual = str(load_settings_raw().get("wechat_db_root") or "").strip()
+    except Exception:
+        manual = ""
+    if manual:
+        mp = Path(manual)
+        try:
+            if (mp / "session").is_dir() and (mp / "message").is_dir():
+                log(f"[唤醒] 使用手动指定路径 {mp}")
+                return mp
+        except Exception:
+            pass
+        roots.append(mp)
+
+    # 1 / 2. 标准形态与 OneDrive 接管形态
+    roots.append(home / "Documents" / "xwechat_files")
+    roots.append(home / "OneDrive" / "Documents" / "xwechat_files")
+
+    # 3. 注册表 FileSavePath（微信 4.x 多数为空或为二进制，取不到就跳过）
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Tencent\WeChat") as _k:
+            _p, _ = winreg.QueryValueEx(_k, "FileSavePath")
+        _p = str(_p or "").strip()
+        if _p and os.path.isdir(_p):
+            _pp = Path(_p)
+            roots.append(_pp if _pp.name.lower() == "xwechat_files" else _pp / "xwechat_files")
+    except Exception:
+        pass
+
+    cands = []
+    tried = []
+    for base in roots:
+        try:
+            if base.is_dir():
+                tried.append(str(base))
+                cands.extend(_db_storage_candidates(base))
+        except Exception:
+            continue
+
+    # 4. 前面全部落空才扫盘
+    if not cands:
+        for _xr in _scan_xwechat_roots():
+            try:
+                _c = _db_storage_candidates(_xr)
+                if _c:
+                    log(f"[唤醒] 兜底扫描命中 {_xr}")
+                    cands.extend(_c)
+            except Exception:
+                continue
+
+    if not cands:
+        log(f"[唤醒] 未找到 xwechat_files（已试: {tried if tried else '无'}）；"
+            f"可在 data\\settings.json 写 wechat_db_root 手动指定")
         return None
+
+    try:
+        cands.sort(key=lambda d: (d / "db_storage").stat().st_mtime, reverse=True)
+    except Exception:
+        pass
+    best = cands[0] / "db_storage"
+    log(f"[唤醒] 定位 db_storage: {best}")
+    return best
 
 
 def _is_candidate_event(names):
@@ -3582,7 +3748,7 @@ def _panel_static_text_key():
     """
     return (ROW_TEXT1, ROW_TEXT2, P_MARK_CHAR, "系统", "托盘图标", "开机自启",
             "发送一条测试弹窗", "退出通知器", "秒",
-            "WeChatNotifier", VERSION, P_AUTHOR)
+            "WeChatNotifier", ver_text(), P_AUTHOR)
 
 
 def _panel_static_layer(s, theme="dark"):
@@ -3662,7 +3828,7 @@ def _panel_static_layer(s, theme="dark"):
     mx_, my_ = L["mark"]
     items = [
         (P_M, P_Y_TITLE, "WeChatNotifier", ft_title, P_CREAM, "lm"),
-        (P_M + tw_title + 10, P_Y_TITLE + 1, VERSION, ft_ver, P_C3, "lm"),
+        (P_M + tw_title + 10, P_Y_TITLE + 1, ver_text(), ft_ver, P_C3, "lm"),
         (right, P_Y_STATUS, P_AUTHOR, ft_author, P_C3, "rm"),
         (L["row_x1"], P_Y_ROW1, ROW_TEXT1, ft_row, P_CREAM, "lm"),
         (L["row_x2"], P_Y_ROW2, ROW_TEXT2, ft_row, P_CREAM, "lm"),
@@ -3864,6 +4030,17 @@ def _ver_tuple(v):
     return tuple((nums + [0, 0, 0])[:3])
 
 
+def _disp_ver(v):
+    """UI 显示用版本号：数字段裁到三段并统一加 v 前缀，不改任何版本判定逻辑。"""
+    t = str(v or "").strip()
+    if not t:
+        return ""
+    if t[:1] in ("v", "V"):
+        t = t[1:]
+    parts = [x for x in t.replace("-", ".").replace("_", ".").split(".") if x != ""]
+    return ("v" + ".".join(parts[:3])) if parts else str(v)
+
+
 def local_version():
     """本地版本：打包后优先读 exe 版本资源，源码运行退回 VERSION 常量。"""
     if getattr(sys, "frozen", False):
@@ -3876,15 +4053,39 @@ def local_version():
     return VERSION
 
 
+# ── 版本号单一真源 ──────────────────────────────────────────────
+# 全程序只有这一处决定「显示什么版本号」：一律由 exe 版本资源（打包态）
+# 或 VERSION 常量（源码态）推导，三处 UI / 托盘 / 控制台 / UA 全部调它，
+# 避免再出现「界面写 0.3.4、实际判定 0.3.3」的两套版本号。
+_VER_TEXT_CACHE = []
+
+
+def ver_text():
+    """界面/日志/UA 统一使用的版本号文本（带 v 前缀、三段）。"""
+    if not _VER_TEXT_CACHE:
+        try:
+            t = _disp_ver(local_version())
+        except Exception as e:
+            _note_err("ver_text", e)
+            t = ""
+        _VER_TEXT_CACHE.append(t or _disp_ver(VERSION) or "v0.0.0")
+    return _VER_TEXT_CACHE[0]
+
+
+def ver_plain():
+    """纯数字版本号（User-Agent 用，不带 v 前缀）。"""
+    return ver_text().lstrip("vV")
+
+
 def _fetch_remote_version(timeout=6.0):
-    """读仓库根 version.json → (版本串, 失败原因)；多源依次回退，全败返回 ("", 原因)。"""
+    """读仓库根 version.json → (完整 info dict, 失败原因)；多源依次回退，全败返回 ({}, 原因)。"""
     import base64
     import urllib.request
     last = "未知错误"
     for url in UPDATE_VER_URLS:
         try:
             req = urllib.request.Request(url, headers={
-                "User-Agent": "WeChatNotifier/" + VERSION,
+                "User-Agent": "WeChatNotifier/" + ver_plain(),
                 "Accept": "application/json",
             })
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -3892,14 +4093,237 @@ def _fetch_remote_version(timeout=6.0):
             if "api.github.com" in url:
                 b64 = (json.loads(raw) or {}).get("content") or ""
                 raw = base64.b64decode(b64).decode("utf-8", "replace")
-            ver = str((json.loads(raw) or {}).get("version") or "").strip()
+            info = json.loads(raw) or {}
+            if not isinstance(info, dict):
+                info = {}
+            ver = str(info.get("version") or "").strip()
             if _ver_tuple(ver) != (0, 0, 0):
-                return ver, ""
+                info["version"] = ver
+                return info, ""
             last = "version.json 缺少 version 字段"
         except Exception as e:
             last = "%s 连接失败" % url.split("/")[2]
             _note_err("_fetch_remote_version", e)
-    return "", last
+    return {}, last
+
+
+def _installer_urls(info):
+    """从 version.json 抽安装包直链：installers 数组（不限个数、按序尝试）优先，
+    installer 单值兜底；去重保序。非 http(s) 或空值一律丢弃。"""
+    cands = []
+    if isinstance(info, dict):
+        arr = info.get("installers")
+        if isinstance(arr, str):
+            arr = [arr]
+        if isinstance(arr, (list, tuple)):
+            cands.extend(arr)
+        cands.append(info.get("installer"))
+    out = []
+    for u in cands:
+        u = str(u or "").strip()
+        if not u.lower().startswith(("http://", "https://")) or u in out:
+            continue
+        out.append(u)
+    return out
+
+
+def _installer_filename(urls, ver=""):
+    """从首个形似直链的 URL 里取安装包文件名；取不到就用版本号拼一个。"""
+    for u in urls or ():
+        name = str(u).split("?")[0].rstrip("/").split("/")[-1]
+        if name.lower().endswith(".exe") and len(name) < 120:
+            return name
+    return "WeChatNotifier_Setup_v%s.exe" % (str(ver or "new").lstrip("vV"))
+
+
+def _update_temp_dir():
+    """安装包落地目录：系统临时区（卸载/重启自动清理，不碰 data、不留残留）。"""
+    base = (os.environ.get("TEMP") or os.environ.get("TMP")
+            or os.path.join(os.path.expanduser("~"), "AppData", "Local", "Temp"))
+    d = os.path.join(base, "WeChatNotifier_Update")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception as e:
+        _note_err("_update_temp_dir", e)
+    return d
+
+
+def _cleanup_installed_setups():
+    """启动时清掉「已经装上」的更新包，装完不留在 %TEMP% 里。
+
+    为什么只能在启动时删：
+      1) 安装器 exe 运行时自己删不掉自己（文件被占用）；
+      2) 旧版本进程也删不掉——它 Popen 拉起安装器后立即退出，那时安装器正在读这个文件。
+    唯一安全窗口是**新版本启动之后**：安装器已结束、文件句柄已释放。
+
+    安全守卫：文件名内嵌版本号，只有「包版本 ≤ 当前运行版本」才删；
+    比当前版本新的包（用户已下载、还没装）一律保留，避免把待装的包误删。
+    只处理本程序自己的更新目录，只动 .exe / .part，删除失败静默等下次启动再试。
+    """
+    base = (os.environ.get("TEMP") or os.environ.get("TMP")
+            or os.path.join(os.path.expanduser("~"), "AppData", "Local", "Temp"))
+    d = os.path.join(base, "WeChatNotifier_Update")
+    try:
+        if not os.path.isdir(d):
+            return 0
+        cur = _ver_tuple(ver_text())
+        done, freed = 0, 0
+        for name in os.listdir(d):
+            low = name.lower()
+            if not (low.endswith(".exe") or low.endswith(".part")):
+                continue
+            if not low.endswith(".part"):
+                m = re.search(r"[_vV](\d+(?:\.\d+){0,3})", name)
+                if not m or _ver_tuple(m.group(1)) > cur:
+                    continue            # 版本未知，或比当前新（待装）：不碰
+            p = os.path.join(d, name)
+            try:
+                sz = os.path.getsize(p)
+                os.remove(p)
+                done += 1
+                freed += sz
+            except Exception as e:
+                _note_err("_cleanup_installed_setups.remove", e)
+        if done:
+            log("[更新] 已清理 %d 个旧安装包，释放 %.1f MB（%s）"
+                % (done, freed / 1048576.0, d))
+        return done
+    except Exception as e:
+        _note_err("_cleanup_installed_setups", e)
+        return 0
+
+
+def _cleanup_installed_setups_later(delay=20.0):
+    """延迟补删一次：安装器收尾慢时文件仍被占用，等它彻底退出再删。"""
+    def _worker():
+        time.sleep(delay)
+        try:
+            _cleanup_installed_setups()
+        except Exception as e:
+            _note_err("_cleanup_installed_setups_later", e)
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+    except Exception as e:
+        _note_err("_cleanup_installed_setups_later", e)
+
+
+def _download_installer(urls, filename, sha256_hex="", size=0, on_tick=None, timeout=20.0):
+    """多源依次下载安装包，边写边算 sha256，首个校验通过的成功即停。
+
+    on_tick(got, total, idx, cnt) 用于绘制进度；返回 (路径, 来源URL, 失败原因)。
+    """
+    import hashlib
+    import urllib.request
+    sha256_hex = str(sha256_hex or "").strip().lower()
+    try:
+        size = int(size or 0)
+    except Exception:
+        size = 0
+    target = os.path.join(_update_temp_dir(), filename)
+    last = "没有可用的下载地址"
+    for idx, url in enumerate(urls or (), 1):
+        part = target + ".part"
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "WeChatNotifier/" + ver_plain(),
+            })
+            h = hashlib.sha256()
+            got = 0
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                total = int(resp.headers.get("Content-Length") or size or 0)
+                with open(part, "wb") as fp:
+                    while True:
+                        buf = resp.read(262144)
+                        if not buf:
+                            break
+                        fp.write(buf)
+                        h.update(buf)
+                        got += len(buf)
+                        if on_tick is not None:
+                            try:
+                                on_tick(got, total, idx, len(urls))
+                            except Exception as e:
+                                _note_err("_download_installer.on_tick", e)
+            if got < 65536:
+                raise IOError("文件过小（%d 字节）" % got)
+            if size and got != size:
+                raise IOError("大小不符（%d/%d）" % (got, size))
+            if sha256_hex and h.hexdigest().lower() != sha256_hex:
+                raise IOError("sha256 校验失败")
+            if os.path.exists(target):
+                os.remove(target)
+            os.replace(part, target)
+            return target, url, ""
+        except Exception as e:
+            _note_err("_download_installer", e)
+            host = url.split("/")[2] if "://" in url else url
+            last = "%s 失败（%s）" % (host, e)
+            try:
+                if os.path.exists(part):
+                    os.remove(part)
+            except Exception:
+                pass
+    return "", "", last
+
+
+def _app_dir_log_path():
+    """自动更新时安装日志的落盘路径：软件目录内 update.log（放不下则返回 None 不写日志）。
+    放软件目录是为了跟程序本体同生共死，卸载时一并被清掉，不在用户磁盘上留孤儿文件。"""
+    try:
+        if getattr(sys, "frozen", False):
+            base = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            base = None
+        if not base:
+            # 源码运行时没有安装目录，退回用户数据目录（同样由卸载段清理）
+            base = str(DATA_DIR)
+        if not os.path.isdir(base):
+            os.makedirs(base, exist_ok=True)
+        probe = os.path.join(base, ".wcn_write_probe")
+        with open(probe, "wb") as fh:
+            fh.write(b"1")
+        try:
+            os.remove(probe)
+        except Exception:
+            pass
+        return os.path.join(base, "update.log")
+    except Exception as e:
+        _note_err("_app_dir_log_path", e)
+        return None
+
+
+def _spawn_updater_installer(setup_path):
+    """直接拉起安装包：不阻塞、不预先等旧进程退出，停旧进程交给安装器的 PrepareToInstall。
+
+    不能自己 Popen 后等（会和安装包的 PrepareToInstall 互锁），
+    也不能复制自身 exe 充当 updater（onedir 依赖 _internal，副本无法独立运行），
+    所以只做一件事：把安装器拉起来就返回，剩下由安装器接管。
+    """
+    try:
+        exe = os.path.abspath(setup_path)
+        if not exe.lower().endswith(".exe") or not os.path.isfile(exe):
+            return False
+        # 安装日志落到软件目录内（卸载时一并清除），不再散落到运行安装包的位置。
+        # Inno 的 /LOG 不认引号包裹的含空格路径，所以用「相对文件名 + 工作目录」
+        # 把日志锚定到软件目录，路径带空格也不会断参。
+        args = [exe, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOSTART=1"]
+        log_path = _app_dir_log_path()
+        work_dir = None
+        if log_path:
+            args.append("/LOG=%s" % os.path.basename(log_path))
+            work_dir = os.path.dirname(log_path)
+        subprocess.Popen(
+            args,
+            cwd=work_dir,
+            creationflags=0x00000008 | 0x00000200,   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        log("[更新] 已直接拉起安装器（全静默）：%s" % exe)
+        return True
+    except Exception as e:
+        _note_err("_spawn_updater_installer", e)
+        return False
 
 
 def _open_url(url):
@@ -3917,64 +4341,115 @@ def _open_url(url):
         return False
 
 
+def _fit_text(draw, txt, bold, pt, base, max_w):
+    """把单行文字压进 max_w：先按 0.5pt 阶梯缩字号，仍超宽再截断加省略号。
+
+    更新弹窗统一排版用：正文可用宽度固定为卡宽减左右边距，长文案不许撑出卡面
+    或压到按钮上，也不能靠临时改字号把版面撑大。
+    """
+    if not txt:
+        return txt, _load_font(bold, pt(base))
+    size = float(base)
+    while size >= base - 2.0:
+        f = _load_font(bold, pt(size))
+        try:
+            if draw.textlength(txt, font=f) <= max_w:
+                return txt, f
+        except Exception:
+            return txt, f
+        size -= 0.5
+    f = _load_font(bold, pt(base - 2.0))
+    out = txt
+    try:
+        while out and draw.textlength(out + "…", font=f) > max_w:
+            out = out[:-1]
+        if out != txt:
+            out = out + "…"
+    except Exception:
+        pass
+    return out, f
+
+
 class _UpdateDialog(object):
     """检测更新结果小弹窗：自绘玻璃底 + 0~2 枚按钮；点按钮执行、点空白或 Esc 关闭。"""
 
-    def __init__(self, root, title, line1, line2, buttons=(), life_ms=25000):
+    def __init__(self, root, title, line1, line2, buttons=(), life_ms=25000,
+                 note=None, sign=""):
         self.root = root
-        self._rects = []          # [(x0, y0, x1, y1, url)] 物理坐标（窗口内）
+        self._rects = []          # [(x0, y0, x1, y1, action)] 物理坐标；action 为 URL 串或可调用对象
         self._toast = None
         try:
             from PIL import Image, ImageDraw
             s = _panel_scale(root) or 1.0
             ss = 2
             k = s * ss
-            W = int(round(372 * k))
-            H = int(round(176 * k))
+            W = int(round(428 * k))
+            # 带摘要/署名的布局要高 20 个逻辑像素，按钮才不会被底部裁掉
+            H = int(round((206 if note is not None else 186) * k))
             Wp, Hp = int(W / ss), int(H / ss)
 
             def pt(p):
                 return max(8, int(round(p * k * 96.0 / 72.0)))
 
-            f_title = _load_font(True, pt(11.0))
-            f_body = _load_font(False, pt(9.5))
-            f_small = _load_font(False, pt(8.75))
-            f_btn = _load_font(False, pt(9.5))
+            f_title = _load_font(True, pt(12.5))
+            f_body = _load_font(False, pt(11.0))
+            f_small = _load_font(False, pt(10.0))
+            f_btn = _load_font(False, pt(11.0))
 
             layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             d = ImageDraw.Draw(layer)
-            m = int(round(24 * k))
-            d.text((m, int(round(40 * k))), title, font=f_title,
+            m = int(round(26 * k))
+            mx = W - 2 * m
+            s_title, f_title = _fit_text(d, title, True, pt, 12.5, mx)
+            s_line1, f_body = _fit_text(d, line1, False, pt, 11.0, mx)
+            s_line2, f_small = _fit_text(d, line2, False, pt, 10.0, mx)
+            d.text((m, int(round(42 * k))), s_title, font=f_title,
                    fill=(242, 237, 228, 255), anchor="lm")
-            d.text((m, int(round(74 * k))), line1, font=f_body,
-                   fill=(242, 237, 228, 225), anchor="lm")
+            d.text((m, int(round(79 * k))), s_line1, font=f_body,
+                   fill=(242, 237, 228, 228), anchor="lm")
             if line2:
-                d.text((m, int(round(98 * k))), line2, font=f_small,
-                       fill=(242, 237, 228, 150), anchor="lm")
+                d.text((m, int(round(105 * k))), s_line2, font=f_small,
+                       fill=(242, 237, 228, 155), anchor="lm")
+            if note is not None:
+                # 摘要行：标签「更新摘要：」+ 固定梗文案，同一行排；右侧留署名
+                y_note = int(round(105 * k))
+                lab = "更新摘要："
+                d.text((m, y_note), lab, font=f_small,
+                       fill=(242, 237, 228, 125), anchor="lm")
+                lw = int(d.textlength(lab, font=f_small))
+                s_note, f_note = _fit_text(d, note, False, pt, 10.0,
+                                           mx - lw - int(round(4 * k)))
+                d.text((m + lw + int(round(4 * k)), y_note), s_note, font=f_note,
+                       fill=(242, 237, 228, 155), anchor="lm")
+                if sign:
+                    d.text((W - m, int(round(132 * k))), sign, font=f_small,
+                           fill=(242, 237, 228, 115), anchor="rm")
 
-            bh = int(round(32 * k))
-            by = H - int(round(18 * k)) - bh
+            bh = int(round(36 * k))
+            by = H - int(round(20 * k)) - bh
             xr = W - m
-            for txt, url, primary in reversed(list(buttons)):
+            for txt, act, primary in reversed(list(buttons)):
                 bw = max(int(round(64 * k)),
-                         int(d.textlength(txt, font=f_btn) + 2 * int(round(16 * k))))
+                         int(d.textlength(txt, font=f_btn) + 2 * int(round(18 * k))))
                 x0 = xr - bw
                 if primary:
+                    # 主操作按钮：强调色实心填充
                     d.rounded_rectangle([x0, by, x0 + bw - 1, by + bh - 1],
                                         radius=int(round(10 * k)), fill=P_ACC)
                     tcol = (24, 20, 16, 255)
                 else:
+                    # 次操作按钮：正常白色实心底，不用浅灰半透明
                     d.rounded_rectangle([x0, by, x0 + bw - 1, by + bh - 1],
                                         radius=int(round(10 * k)),
-                                        fill=(255, 255, 255, 26),
-                                        outline=(255, 255, 255, 66), width=max(1, ss))
-                    tcol = (242, 237, 228, 235)
+                                        fill=(255, 255, 255, 243),
+                                        outline=(255, 255, 255, 255), width=max(1, ss))
+                    tcol = (30, 26, 22, 255)
                 d.text((x0 + bw / 2.0, by + bh / 2.0), txt, font=f_btn,
                        fill=tcol, anchor="mm")
                 self._rects.append((x0 / float(ss) + GLASS_PAD * s,
                                     by / float(ss) + GLASS_PAD * s,
                                     (x0 + bw) / float(ss) + GLASS_PAD * s,
-                                    (by + bh) / float(ss) + GLASS_PAD * s, url))
+                                    (by + bh) / float(ss) + GLASS_PAD * s, act))
                 xr = x0 - int(round(10 * k))
 
             layer = layer.resize((Wp, Hp), Image.LANCZOS)
@@ -3982,7 +4457,7 @@ class _UpdateDialog(object):
             sh = ctypes.windll.user32.GetSystemMetrics(1)
             gx = max(0, (sw - Wp) // 2)
             gy = max(0, int((sh - Hp) * 0.34))
-            bg, Pc = _render_toast_bg(Wp, Hp, s, gx, gy)
+            bg, Pc = _render_toast_bg_solid(Wp, Hp, s)
             img = _compose(bg, layer)
             self._toast = _LayeredToast(root, img, gx - Pc, gy - Pc,
                                         const_alpha=255,
@@ -3998,11 +4473,16 @@ class _UpdateDialog(object):
             self.close()
 
     def _on_press(self, e):
-        for x0, y0, x1, y1, url in self._rects:
+        for x0, y0, x1, y1, act in self._rects:
             if x0 <= e.x <= x1 and y0 <= e.y <= y1:
-                if url:
-                    _open_url(url)
                 self.close()
+                try:
+                    if callable(act):
+                        act()
+                    elif act:
+                        _open_url(act)
+                except Exception as ex:
+                    _note_err("_UpdateDialog.action", ex)
                 return
         self.close()
 
@@ -4013,6 +4493,126 @@ class _UpdateDialog(object):
                 self._toast = None
         except Exception as e:
             _note_err("_UpdateDialog.close", e)
+
+
+class _UpdateProgressDialog(object):
+    """下载进度小窗：分层玻璃底 + 进度条；窗口尺寸固定，逐帧热更新画面。"""
+
+    def __init__(self, root, title, line1="", line2="", frac=0.0, show_bar=True):
+        self.root = root
+        # show_bar=False：不画进度条底槽，用于「无法预估进度、只用三点轮换」的场景
+        self._show_bar = bool(show_bar)
+        self._toast = None
+        self._bg = None
+        self._pil = None
+        self._fonts = None
+        self._geo = None
+        self._xy = (0, 0)
+        self._lock = threading.Lock()
+        self._txt = {"title": str(title), "line1": str(line1),
+                     "line2": str(line2), "frac": float(frac or 0.0)}
+        try:
+            from PIL import Image, ImageDraw
+            self._pil = (Image, ImageDraw)
+            s = _panel_scale(root) or 1.0
+            ss = 2
+            k = s * ss
+            W = int(round(428 * k))
+            H = int(round(184 * k))
+            Wp, Hp = int(W / ss), int(H / ss)
+            self._geo = (W, H, Wp, Hp, s, k, ss)
+
+            def pt(p):
+                return max(8, int(round(p * k * 96.0 / 72.0)))
+
+            self._fonts = (_load_font(True, pt(12.5)),
+                           _load_font(False, pt(11.0)),
+                           _load_font(False, pt(10.0)))
+            self._pt = pt
+            sw = ctypes.windll.user32.GetSystemMetrics(0)
+            sh = ctypes.windll.user32.GetSystemMetrics(1)
+            gx = max(0, (sw - Wp) // 2)
+            gy = max(0, int((sh - Hp) * 0.34))
+            self._xy = (gx, gy)
+            bg, Pc = _render_toast_bg_solid(Wp, Hp, s)
+            self._bg = bg
+            self._toast = _LayeredToast(root, self._paint(), gx - Pc, gy - Pc,
+                                        const_alpha=255,
+                                        fade=_scale_px(GLASS_FADE, s),
+                                        topmost=True)
+        except Exception as e:
+            _note_err("_UpdateProgressDialog", e)
+            self.close()
+
+    def _paint(self):
+        Image, ImageDraw = self._pil
+        W, H, Wp, Hp, s, k, ss = self._geo
+        f_title, f_body, f_small = self._fonts
+        t = self._txt
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        m = int(round(26 * k))
+        mx = W - 2 * m
+        pt = self._pt
+        s_title, f_title = _fit_text(d, t["title"], True, pt, 12.5, mx)
+        s_line1, f_body = _fit_text(d, t["line1"], False, pt, 11.0, mx)
+        s_line2, f_small = _fit_text(d, t["line2"], False, pt, 10.0, mx)
+        d.text((m, int(round(42 * k))), s_title, font=f_title,
+               fill=(242, 237, 228, 255), anchor="lm")
+        d.text((m, int(round(79 * k))), s_line1, font=f_body,
+               fill=(242, 237, 228, 228), anchor="lm")
+        by = int(round(99 * k))
+        bh = int(round(11 * k))
+        if self._show_bar:
+            bx0, bx1 = m, W - m
+            rad = int(bh / 2.0)
+            d.rounded_rectangle([bx0, by, bx1, by + bh], radius=rad,
+                                fill=(255, 255, 255, 30))
+            try:
+                frac = float(t.get("frac") or 0.0)
+            except Exception:
+                frac = 0.0
+            frac = max(0.0, min(1.0, frac))
+            if frac > 0:
+                wpx = max(bh, int((bx1 - bx0) * frac))
+                d.rounded_rectangle([bx0, by, bx0 + wpx, by + bh], radius=rad,
+                                    fill=P_ACC)
+            l2_y = int(round(136 * k))
+        else:
+            # 无进度条（三点轮换）：说明文字落回与 _UpdateDialog 同一基线，窗口切换不跳动
+            l2_y = int(round(105 * k))
+        d.text((m, l2_y), s_line2, font=f_small,
+               fill=(242, 237, 228, 155), anchor="lm")
+        layer = layer.resize((Wp, Hp), Image.LANCZOS)
+        return _compose(self._bg.copy(), layer)
+
+    def set(self, title=None, line1=None, line2=None, frac=None):
+        with self._lock:
+            if title is not None:
+                self._txt["title"] = str(title)
+            if line1 is not None:
+                self._txt["line1"] = str(line1)
+            if line2 is not None:
+                self._txt["line2"] = str(line2)
+            if frac is not None:
+                try:
+                    self._txt["frac"] = float(frac)
+                except Exception:
+                    pass
+        if self._toast is None:
+            return
+        try:
+            _layer_set_image(self._toast, self._paint())
+        except Exception as e:
+            _note_err("_UpdateProgressDialog.set", e)
+
+    def close(self):
+        try:
+            if self._toast is not None:
+                self._toast.destroy()
+                self._toast = None
+        except Exception as e:
+            _note_err("_UpdateProgressDialog.close", e)
 
 
 # ── 分层窗口辅助：定位/改名/热更新画面 ──
@@ -4752,32 +5352,156 @@ class _ControlPanel(object):
         self._redraw()
 
         def work():
-            remote, why = _fetch_remote_version()
+            info, why = _fetch_remote_version()
             try:
-                self.root.after(0, lambda: self._on_update_result(loc, remote, why))
+                self.root.after(0, lambda: self._on_update_result(loc, info, why))
             except Exception as e:
                 _note_err("_check_update.after", e)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_update_result(self, loc, remote, why):
+    def _on_update_result(self, loc, info, why):
         self._upd_busy = False
         self._redraw()
-        if not remote:
+        if not isinstance(info, dict) or not info:
             _UpdateDialog(self.root, "检测更新", "无法获取远端版本信息",
                           str(why)[:40] or "请检查网络后重试", (), life_ms=8000)
             return
-        log("[更新] 远端 %s / 本地 %s" % (remote, loc))
-        if _ver_tuple(remote) > _ver_tuple(loc):
-            _UpdateDialog(self.root, "发现新版本 " + remote,
-                          "当前 %s，远端 %s" % (loc, remote),
-                          "点下面任意一个入口下载，覆盖旧文件即可（data 目录别删）",
-                          (("网盘下载", UPDATE_PAGE, True),
-                           ("GitHub", GITHUB_URL, False)))
-        else:
+        remote = str(info.get("version") or "")
+        log("[更新] 远端 %s / 本地 %s" % (_disp_ver(remote), ver_text()))
+        if _ver_tuple(remote) <= _ver_tuple(loc):
             _UpdateDialog(self.root, "已是最新版本",
-                          "当前 %s，远端 %s" % (loc, remote),
+                          "当前 %s，远端 %s" % (ver_text(), _disp_ver(remote)),
                           "无需更新", (), life_ms=6000)
+            return
+        urls = _installer_urls(info)
+        try:
+            size = int(info.get("size") or 0)
+        except Exception:
+            size = 0
+        sha = str(info.get("sha256") or "").strip()
+        if urls:
+            _UpdateDialog(
+                self.root, "发现新版本 " + _disp_ver(remote),
+                "当前 %s，远端 %s" % (ver_text(), _disp_ver(remote)),
+                "",
+                (("网盘下载", UPDATE_PAGE, False),
+                 ("直接下载", lambda: self._start_update(urls, sha, size, remote), True)),
+                life_ms=180000,
+                note="“我不道啊  想到哪更到哪”",
+                sign="—— 懒惰的不理笨笨")
+        else:
+            _UpdateDialog(
+                self.root, "发现新版本 " + _disp_ver(remote),
+                "当前 %s，远端 %s" % (ver_text(), _disp_ver(remote)),
+                "远端未配直链，请走网盘或 GitHub 手动更新",
+                (("网盘下载", UPDATE_PAGE, True),
+                 ("GitHub", GITHUB_URL, False)),
+                life_ms=180000)
+
+    # ── 自动更新：多源下载 → sha256 校验 → 脱离进程安装 → 装完自动启动新版 ──
+    def _start_update(self, urls, sha, size, ver):
+        """点「立即更新」：后台按序试源，失败自动换下一个源。"""
+        if getattr(self, "_dl_busy", False):
+            return
+        self._dl_busy = True
+        name = _installer_filename(urls, ver)
+        log("[更新] 开始下载 v%s：%d 个源 → %s" % (ver, len(urls), name))
+        dlg = _UpdateProgressDialog(self.root, "正在下载 " + _disp_ver(ver),
+                                    "连接下载源…", "第 1/%d 个下载源" % len(urls))
+        self._dl_dlg = dlg
+
+        def tick(got, total, idx, cnt):
+            if total:
+                line1 = "已下载 %.1f / %.1f MB" % (got / 1048576.0, total / 1048576.0)
+                frac = got / float(total)
+            else:
+                line1 = "已下载 %.1f MB" % (got / 1048576.0)
+                frac = 0.0
+            line2 = "第 %d/%d 个下载源" % (idx, cnt)
+            try:
+                self.root.after(0, lambda: dlg.set(line1=line1, line2=line2, frac=frac))
+            except Exception as e:
+                _note_err("_start_update.tick", e)
+
+        def work():
+            path, src, reason = _download_installer(urls, name, sha, size, on_tick=tick)
+
+            def done():
+                self._dl_busy = False
+                self._dl_dlg = None
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+                if not path:
+                    log("[更新] 下载失败：%s" % reason)
+                    _UpdateDialog(self.root, "下载失败", "所有下载源都没能拿到安装包",
+                                  str(reason)[:56], (), life_ms=15000)
+                    return
+                log("[更新] 下载完成：%s ← %s" % (path, src))
+                _UpdateDialog(self.root, "下载完成，可以安装了",
+                              "已通过校验：%s" % os.path.basename(path),
+                              "点「立即安装」会关闭程序、静默安装并自动启动新版",
+                              (("立即安装", lambda: self._install_now(path), True),
+                               ("稍后", "", False)),
+                              life_ms=180000)
+
+            try:
+                self.root.after(0, done)
+            except Exception as e:
+                _note_err("_start_update.done", e)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _install_now(self, path):
+        """点「立即安装」：直接拉起安装器，界面用三点轮换取代表在运行，随后退出让安装器接手。"""
+        log("[更新] 开始安装：%s" % path)
+        if not _spawn_updater_installer(path):
+            _UpdateDialog(self.root, "无法开始安装", "安装包路径异常或已被删除",
+                          "请手动运行：%s" % os.path.basename(str(path)), (), life_ms=15000)
+            return
+        # 安装器已在跑，耗时不可预知：不做进度条，只用「.」「..」「...」轮换表示仍在运行
+        try:
+            dlg = _UpdateProgressDialog(self.root, "正在安装.", "安装器已启动",
+                                        "程序即将自动退出", frac=0.0, show_bar=False)
+            state = {"i": 0}
+
+            def _tick():
+                state["i"] = (state["i"] + 1) % 3
+                try:
+                    dlg.set(title="正在安装" + "." * (state["i"] + 1))
+                except Exception as e:
+                    _note_err("_ControlPanel._install_now.tick", e)
+
+            def _step(left):
+                if left <= 0:
+                    try:
+                        dlg.close()
+                    except Exception:
+                        pass
+                    try:
+                        self._quit_all()
+                    except Exception as e:
+                        _note_err("_ControlPanel._install_now.quit", e)
+                    return
+                _tick()
+                try:
+                    self.root.after(420, lambda: _step(left - 1))
+                except Exception as e:
+                    _note_err("_ControlPanel._install_now.after", e)
+                    try:
+                        self._quit_all()
+                    except Exception as e2:
+                        _note_err("_ControlPanel._install_now.quit", e2)
+
+            _step(6)   # 6 帧 × 420ms ≈ 2.5 秒，三点至少转过两圈
+        except Exception as e:
+            _note_err("_ControlPanel._install_now.hint", e)
+            try:
+                self._quit_all()
+            except Exception as e2:
+                _note_err("_ControlPanel._install_now.quit", e2)
 
     def _quit_all(self):
         """退出通知器：结束后台监听 + 注销托盘 + 关闭面板。"""
@@ -5325,7 +6049,7 @@ class _TrayIcon(object):
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
             nid.uCallbackMessage = WM_TRAYICON
             nid.hIcon = ctypes.c_void_p(int(self._hicon)) if self._hicon else None
-            nid.szTip = ("WeChatNotifier " + VERSION)[:127]
+            nid.szTip = ("WeChatNotifier " + ver_text())[:127]
             ok = ctypes.windll.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
             self._icon_visible = bool(ok)
             if ok:
@@ -5456,6 +6180,10 @@ def run_background(show_panel=False):
         return
 
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+
+    # 装完不留包：新版本启动这一刻安装器已退出，是唯一能安全删掉安装包的窗口
+    _cleanup_installed_setups()
+    _cleanup_installed_setups_later(20.0)
 
     import pythoncom
     pythoncom.CoInitialize()
@@ -6067,7 +6795,7 @@ def run_gate_status():
         print("  微信未运行：找不到 weixin.exe 主窗口")
         return 2
     pid = _wechat_pid_of(hwnd)
-    print("  通知器版本    : %s" % VERSION)
+    print("  通知器版本    : %s" % ver_text())
     print("  微信 PID      : %d" % pid)
     try:
         import wechat_uia as U
@@ -6132,7 +6860,7 @@ def main():
     # ── 无参数启动 = 双击 exe：确保后台在跑，然后打开面板 ──
     if getattr(sys, "frozen", False):
         try:
-            ctypes.windll.kernel32.SetConsoleTitleW("WeChatNotifier " + VERSION)
+            ctypes.windll.kernel32.SetConsoleTitleW("WeChatNotifier " + ver_text())
         except Exception:
             pass
     if _bg_alive():
