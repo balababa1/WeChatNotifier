@@ -2,8 +2,6 @@
   "version": "0.3.5",
   "installers": [
     "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.5/WeChatNotifier_Setup_v0.3.5.exe",
-    "https://ghproxy.net/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.5/WeChatNotifier_Setup_v0.3.5.exe",
-    "https://gh-proxy.com/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.5/WeChatNotifier_Setup_v0.3.5.exe",
     "https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.5/WeChatNotifier_Setup_v0.3.5.exe"
   ],
   "installer": "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.5/WeChatNotifier_Setup_v0.3.5.exe",
