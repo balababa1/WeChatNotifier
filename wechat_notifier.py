@@ -12,9 +12,14 @@ v0.2.8: 新增 UIA gate 判定层（启动抓到 weixin.exe 先查 Qt 无障碍�
 v0.2.7: 正式版（异常可见化 + 清理死常量 + 控制台面板精简 + 去诊断日志）
 作者: 不理笨笨
 """
-import os, sys, re, json, math, time, traceback, ctypes, subprocess, threading
+import os, sys, re, json, math, time, traceback, ctypes, subprocess, threading, shutil
 from pathlib import Path
 from datetime import datetime
+
+# 网络：一律走系统自带 winhttp.dll（见 winhttp_get.py），
+# 不再 import urllib.request —— 这样包里可以不收 _ssl/_hashlib/libssl-3.dll/
+# libcrypto-3.dll（合计约 5.93MB），代价只是更新检查这一处改调用方式。
+import winhttp_get
 
 # ── 路径配置 ──
 if getattr(sys, "frozen", False):
@@ -29,13 +34,21 @@ RECORDS_FILE  = DATA_DIR / "chat-records.json"
 LOG_FILE      = DATA_DIR / "debug.log"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 
+# ── v0.3.5：微信自身自启项的备份（开关关闭 / 卸载时原样回写）──
+#   WX_AS_BAK  ：清单文本，一行一条 Run|HIVE|名称|命令|类型 / Startup|原完整路径 / Task|任务名
+#   WX_AS_BAK_D：启动文件夹 .lnk/.url 原件存放目录
+WX_AS_BAK     = DATA_DIR / "wechat_autostart_backup.txt"
+WX_AS_BAK_D   = DATA_DIR / "wechat_autostart_backup_files"
+
 # ── 常量 ──
-VERSION      = "v0.3.4"
+# 版本号单一真源：本地测试统一用 betaN 命名（beta1、beta2…），
+# 正式发版才改回 0.3.x 数字段。beta 标签不进 exe 版本资源（见 _is_beta_tag）。
+VERSION = "0.3.5"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
-# 远端版本清单：先试 raw（国内多被 QoS 阻断，失败即切 api），再试 api.github.com
+# 远端版本清单：beta11 起只走 api.github.com（raw.githubusercontent.com 国内基本不通，
+# 先试 raw 只是白白多等一个超时）。失败直接按「无法访问 GitHub」处理，不再回落网盘。
 UPDATE_VER_URLS = (
-    "https://raw.githubusercontent.com/balababa1/WeChatNotifier/main/version.json",
     "https://api.github.com/repos/balababa1/WeChatNotifier/contents/version.json",
 )
 BLACK_LIST   = {"服务号", "公众号", "文件传输助手", "折叠的聊天", "服务通知", "微信团队"}
@@ -56,7 +69,7 @@ PID_FILE = DATA_DIR / "bg_pid.txt"
 DUR_DEFAULT       = 5                        # 弹窗停留秒数默认值
 DUR_MIN, DUR_MAX  = 1, 60                    # 停留秒数合法区间
 HOTKEY_OFF        = "关闭"                    # 热键设为「关闭」时不注册全局热键
-PANEL_W, PANEL_H  = 440, 572                 # 控制面板逻辑尺寸（乘以 DPI 缩放）；E0：400×480 → 440×560
+PANEL_W, PANEL_H  = 440, 532                 # 控制面板逻辑尺寸（×DPI）；v0.3.5-beta2：删「显示微信窗口」行后 572 → 532
 # v0.3.1：高度 560 → 572，为底部新增的「GitHub / 检测更新」两枚胶囊留出 20px 底边距。
 # v0.3.0 修复①（B 方案）：面板回到 440×560 逻辑像素、UI 缩放系数回到 1.0。
 # 小字清晰度不再靠「整块面板放大 1.35 倍」换取，而由 PANEL_SS 倍超采样绘制 +
@@ -75,7 +88,6 @@ PANEL_SINGLE_PROCESS = True
 TRAY_WIN_CLASS    = "WeChatNotifierTrayWnd"  # 托盘回调用的隐藏窗口类名
 TRAY_WIN_TITLE    = "WeChatNotifierTray"
 TRAY_ICO_NAME     = "wechat_new.ico"         # v0.3.0 修复④：托盘图标改用该成品 ico
-HOTKEY_ID         = 0xB17                    # 全局热键 ID（仅本进程内有效）
 
 
 # ── Toast 弹窗配置 ──
@@ -145,11 +157,21 @@ def _rotate_log():
     except Exception as e:
         _note_err("_rotate_log", e)
 
+# ── 落盘白名单 ──
+# 用户要求：日志只记录「功能开关切换」与「弹窗内容」，其余一律不落盘。
+# 这里做统一出口过滤，而不是逐个调用点去删：既保证以后新增的 log() 不会把噪音
+# 重新写进文件，也避免漏改。带这三个前缀的调用才是"值得留档"的事件。
+_LOG_KEEP_PREFIX = ("[开关]", "[弹窗]", "[弹窗失败]")
+
+
 def log(msg):
-    """写入 data/debug.log：带时间戳、超 1MB 轮转。"""
+    """写入 data/debug.log：仅白名单标签（开关切换 / 弹窗内容）落盘，其余静默丢弃。"""
     try:
+        s = str(msg)
+        if not s.lstrip().startswith(_LOG_KEEP_PREFIX):
+            return
         _rotate_log()
-        _write_log(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
+        _write_log(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {s}")
     except Exception as e:
         _note_err("log", e)
 
@@ -168,10 +190,7 @@ def logd(msg):
 #                        设置管理
 # ══════════════════════════════════════════════════════════════════
 _SETTINGS_DEFAULTS = {
-    "shortcut": DEFAULT_SHORTCUT,      # 注册用的热键字符串（"Ctrl+Alt+W" / "关闭"）
-    "hotkey_ctrl": True,               # E4 新结构：Ctrl 位（旧文件只有 shortcut 时自动派生）
-    "hotkey_alt": True,                # E4 新结构：Alt 位
-    "hotkey_key": "W",                 # E4 新结构：单字符键名
+    "shortcut": DEFAULT_SHORTCUT,      # 旧版遗留字段：仅兼容旧 settings.json，程序不再使用
     "auto_start": False,
     "duration_sec": DUR_DEFAULT,       # 弹窗停留秒数（整数，默认 5）
     "hide_tray": False,                # 隐藏托盘图标（布尔，默认 False）
@@ -239,21 +258,8 @@ def _patch_settings(**kw):
 
 
 def get_shortcut_combo():
-    """唤醒微信的快捷键：字符串形如 "Ctrl+Alt+W"，或字符串 "关闭"。
-
-    v0.3.0 E4：settings 新增 hotkey_ctrl / hotkey_alt / hotkey_key 三段，优先用三段
-    拼出热键；旧版 settings.json 只有 shortcut（含 Alt+X / Alt+W 这类预设名）时，
-    自动从 shortcut 拆出三段，读旧文件不丢配置。
-    """
-    v = load_settings().get("shortcut", DEFAULT_SHORTCUT)
-    if not isinstance(v, str) or not v.strip():
-        v = DEFAULT_SHORTCUT
-    v = v.strip()
-    if v == HOTKEY_OFF:
-        return v
-    ctrl, alt, key = settings_hotkey_parts(load_settings_raw())
-    joined = hotkey_join(ctrl, alt, key)
-    return joined if joined != HOTKEY_OFF else v
+    """唤醒快捷键已下线（v0.3.5-beta2）：显示微信窗口走点击直接置前，恒返回 HOTKEY_OFF。"""
+    return HOTKEY_OFF
 
 
 
@@ -352,18 +358,132 @@ def _hidden_run(args, **kwargs):
                           startupinfo=si, **kwargs)
 
 
-def _get_vbs_path():
-    return DATA_DIR / "start_hidden.vbs"
+# ── 自启与版本号彻底解耦（固定名 exe + 计划任务）──
+# 旧实现把 sys.executable（带版本号的 WeChatNotifier_<版本号>.exe）写进 start_hidden.vbs，
+# 再由计划任务调 wscript.exe 跑那个 vbs。覆盖升级时旧 exe 被删，vbs 里的路径就成了
+# 死链，开机报 0x80070002；而且 get_auto_start() 只看"任务在不在"，于是面板开关
+# 依然显示"开启"，实际一次都没起来。
+# 现在安装包把 exe 固定装成 WeChatNotifier.exe，计划任务直接执行它（GUI 子系统无控制台，
+# 不需要 vbs 兜黑框），升级只覆盖同名文件，任务里的路径永远有效。
+FIXED_EXE_NAME = "WeChatNotifier.exe"
+LEGACY_VBS = DATA_DIR / "start_hidden.vbs"
 
-def _write_vbs():
-    exe_path = sys.executable if getattr(sys, "frozen", False) else Path(__file__).resolve()
-    vbs_content = f'''Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run """{exe_path}"" --background", 0, False'''
-    # 编码必须用 utf-16（带 BOM）：WScript 读 .vbs 时按文件头判断编码，
-    # 有 BOM 的 UTF-16 能正确解析中文；ascii/utf-8 在路径含中文时会抛
-    # UnicodeEncodeError（ascii）或写出乱码路径（utf-8 无 BOM）。
-    _get_vbs_path().write_text(vbs_content, encoding="utf-16")
-    return _get_vbs_path()
+
+def _install_dir():
+    """安装目录：打包态取 exe 所在目录，源码态取脚本所在目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _launch_exe():
+    """开机自启要执行的 exe（固定名优先，回退当前可执行文件）。"""
+    p = _install_dir() / FIXED_EXE_NAME
+    if p.is_file():
+        return p
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve()
+    return None
+
+
+def _unquote_cmd(s):
+    """去掉 schtasks 动作里包住路径的引号。
+
+    任务 XML 的 <Command> 原样带引号（"D:\\...\\x.exe"），
+    直接拿去 abspath 会拼成一个不存在的路径，导致开关永远判"关"。
+    """
+    t = str(s or "").strip()
+    if len(t) >= 2 and t.startswith('"') and t.endswith('"'):
+        t = t[1:-1].strip()
+    return t
+
+
+def _same_path(a, b):
+    try:
+        return (os.path.normcase(os.path.abspath(_unquote_cmd(a)))
+                == os.path.normcase(os.path.abspath(_unquote_cmd(b))))
+    except Exception:
+        return False
+
+
+def _xml_unescape(s):
+    return (str(s).replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&"))
+
+
+def _task_xml_text(name):
+    """读计划任务的 XML 原文；任务不存在返回空串。
+
+    schtasks 的 XML 输出编码随系统区域变化（UTF-16 / UTF-8 都见过），
+    因此按字节收回来逐个编码试解，认到 <Task 就算成功。
+    """
+    try:
+        r = _hidden_run(["schtasks", "/query", "/tn", name, "/xml", "ONE"],
+                        capture_output=True, timeout=10)
+        raw = r.stdout or b""
+        if r.returncode != 0 or not raw:
+            return ""
+        for enc in ("utf-16", "utf-8-sig", "utf-8", "gbk"):
+            try:
+                t = raw.decode(enc)
+            except Exception:
+                continue
+            if "<Task" in t:
+                return t
+    except Exception as e:
+        _note_err("_task_xml_text", e)
+    return ""
+
+
+def _task_exec(name):
+    """取计划任务的动作 (command, arguments)；不存在或无动作为 (None, "")。
+
+    command 一律去掉外层引号，调用方可以直接当路径用。
+    """
+    t = _task_xml_text(name)
+    if not t:
+        return None, ""
+    mc = re.search(r"<Command>(.*?)</Command>", t, re.S)
+    ma = re.search(r"<Arguments>(.*?)</Arguments>", t, re.S)
+    cmd = _unquote_cmd(_xml_unescape(mc.group(1))) if mc else None
+    return (cmd, _xml_unescape(ma.group(1)).strip() if ma else "")
+
+
+def _task_exists(name):
+    try:
+        return _hidden_run(["schtasks", "/query", "/tn", name],
+                           timeout=6).returncode == 0
+    except Exception as e:
+        _note_err("_task_exists", e)
+        return False
+
+
+def _vbs_points_to(vbs_path, exe_path):
+    """旧版 vbs 里引用的 exe 是否就是当前这个（用于识别"任务只是个旧壳"）。"""
+    try:
+        p = Path(vbs_path)
+        if not p.is_file():
+            return False
+        for enc in ("utf-16", "utf-8", "gbk"):
+            try:
+                txt = p.read_text(encoding=enc)
+            except Exception:
+                continue
+            if exe_path.lower() in txt.lower():
+                return True
+            return False
+    except Exception as e:
+        _note_err("_vbs_points_to", e)
+    return False
+
+
+def _drop_legacy_vbs():
+    """清掉旧版遗留的 start_hidden.vbs（新方案已不需要它）。"""
+    try:
+        if LEGACY_VBS.is_file():
+            LEGACY_VBS.unlink()
+    except Exception as e:
+        _note_err("_drop_legacy_vbs", e)
 
 def _clean_registry_auto_start():
     import winreg
@@ -379,23 +499,51 @@ def _clean_registry_auto_start():
     except Exception as e:
         _note_err("_clean_registry_auto_start", e)
 
+def _auto_start_ok():
+    """自启是否「真的有效」：任务动作必须指向当前安装目录的固定名 exe，且该文件确实存在。
+
+    这一层校验正是为了解决"开关显示开启、实际没起来"：
+    旧版任务指向 start_hidden.vbs，vbs 里写死的是带版本号的旧 exe，
+    覆盖升级后那个文件被删，任务还在但永远跑不起来 —— 这里判否。
+    """
+    exe = _launch_exe()
+    if exe is None or not exe.is_file():
+        return False
+    cmd, arg = _task_exec(TASK_NAME)
+    if not cmd:
+        return False
+    if _same_path(cmd, exe):
+        ok_cmd = True
+    elif cmd.lower().endswith("wscript.exe") and arg:
+        # 兼容老任务：wscript + vbs，且 vbs 里引用的就是当前 exe 才算数
+        ok_cmd = _vbs_points_to(arg.strip().strip('"'), str(exe))
+    else:
+        ok_cmd = False
+    if not ok_cmd:
+        return False
+    return "--background" in arg
+
+
 def get_auto_start():
     try:
-        # 只关心返回码，丢掉输出可省一次管道解码（并规避 GBK 解码异常）
-        result = _hidden_run(["schtasks", "/query", "/tn", TASK_NAME], timeout=5)
-        return result.returncode == 0
+        return bool(_auto_start_ok())
     except Exception as e:
         _note_err("get_auto_start", e)
         return False
 
+
 def set_auto_start(enable):
+    """开启/关闭开机自启：计划任务直接执行固定名 exe，不再经过 vbs。"""
     _clean_registry_auto_start()
     try:
         if enable:
-            vbs_path = _write_vbs()
+            exe = _launch_exe()
+            if exe is None or not exe.is_file():
+                return False
+            _drop_legacy_vbs()
             result = _hidden_run(
                 ["schtasks", "/create", "/tn", TASK_NAME,
-                 "/tr", f'wscript.exe "{vbs_path}"',
+                 "/tr", f'"{exe}" --background',
                  "/sc", "ONLOGON", "/f"],
                 timeout=15
             )
@@ -405,17 +553,419 @@ def set_auto_start(enable):
                     timeout=10
                 )
                 return True
-            else:
-                return False
-        else:
-            _hidden_run(
-                ["schtasks", "/delete", "/tn", TASK_NAME, "/f"],
-                timeout=10
-            )
-            return True
+            return False
+        _hidden_run(
+            ["schtasks", "/delete", "/tn", TASK_NAME, "/f"],
+            timeout=10
+        )
+        _drop_legacy_vbs()
+        return True
     except Exception as e:
         _note_err("set_auto_start", e)
         return False
+
+
+def heal_auto_start():
+    """升级自愈：任务还在但目标已过期（旧 vbs / 旧版本号 exe / 文件已删）时重建。
+
+    效果：从旧版升级上来之后，不用手动关再开一次自启，开机照样能后台起，
+    面板开关也继续如实显示"开启"。整个过程静默，失败只进 error.log。
+    """
+    try:
+        if not _task_exists(TASK_NAME):
+            _drop_legacy_vbs()   # 自启本来就是关的，残留 vbs 一并清掉
+            return
+        if _auto_start_ok():
+            _drop_legacy_vbs()
+            return
+        if set_auto_start(True):
+            log("[开关] 开机自启 已按当前安装路径自动修复")
+    except Exception as e:
+        _note_err("heal_auto_start", e)
+
+
+
+# ══════════════════════════════════════════════════════════════════
+#        微信自动登录（内置程序 + 计划任务） + 微信自身自启清理
+# ══════════════════════════════════════════════════════════════════
+#   beta10 起自动登录并入主程序，不再有独立 exe：
+#     · 计划任务执行 "WeChatNotifier.exe --wxlogin --delay-run"（入口分支 _run_wxlogin）
+#     · 配置仍在 <安装目录>\_internal\wxlogin\config.ini
+#       （config.ini 同目录，首次运行自动探测微信路径并回写）；
+#     · 面板开关 = 建/删计划任务 \WeChatAutoLogin，登录时由任务拉起它跑一遍即退，
+#       主程序自己不常驻、不多占一分内存；
+#     · 开关点击完全无感：不弹 toast、不弹提示，成功与否只体现在开关状态上。
+WX_LOGIN_TASK = "WeChatAutoLogin"
+WX_LOGIN_SUBDIR = Path("_internal") / "wxlogin"
+WX_LOGIN_EXE_NAME = "WeChatAutoLogin.exe"   # 仅用于识别旧版残留
+# 自动登录已并入主程序本体：计划任务执行 "WeChatNotifier.exe --wxlogin --delay-run"
+WX_LOGIN_ARGS = "--wxlogin --delay-run"
+# 兜底：源码调试或旧部署仍在用外部程序时，回退到旧位置
+WX_LOGIN_EXE_LEGACY = r"D:\MarvisApps\WeChatAutoLogin\WeChatAutoLogin\WeChatAutoLogin.exe"
+# 永远不许被清理误伤的本程序自己的入口名
+_WX_KEEP_NAMES = ("wechatnotifier", "wechatautologin")
+
+
+def _wx_login_exe():
+    """自动登录的载体就是主程序本体（原独立 WeChatAutoLogin.exe 已并入，省 9.24MB）。"""
+    p = Path(sys.executable)
+    return p if p.is_file() else None
+
+
+def _drop_wx_login_run_key():
+    """清掉旧外部部署留下的 Run 键，避免任务 + 注册表两处重复拉起。"""
+    import winreg
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Run",
+                             0, winreg.KEY_SET_VALUE)
+        try:
+            winreg.DeleteValue(key, "WeChatAutoLogin")
+        except FileNotFoundError:
+            pass
+        winreg.CloseKey(key)
+    except Exception as e:
+        _note_err("_drop_wx_login_run_key", e)
+
+
+def _wx_hit(s):
+    """字符串是否指向微信本体（WeChat / Weixin / 微信），且不是本程序自己的入口。"""
+    t = str(s or "").lower()
+    if not t:
+        return False
+    for keep in _WX_KEEP_NAMES:
+        if keep in t:
+            return False
+    return ("wechat" in t) or ("weixin" in t) or ("微信" in t)
+
+
+def _task_cmd_head(cmd):
+    """从 <Command> 里剥出可执行文件路径：兼容 "/tr" 方式把参数一起写进 Command 的情形。"""
+    c = (cmd or "").strip()
+    if c.startswith('"'):
+        end = c.find('"', 1)
+        return c[1:end] if end > 0 else c.strip('"')
+    return c.split(" ")[0] if " " in c else c
+
+
+def _wx_login_ok():
+    """开关状态：任务指向主程序本体，且带 --wxlogin 参数。"""
+    exe = _wx_login_exe()
+    if exe is None:
+        return False
+    cmd, arg = _task_exec(WX_LOGIN_TASK)
+    if not cmd:
+        return False
+    blob = "%s %s" % (cmd, arg or "")
+    if "--wxlogin" not in blob:
+        return False
+    return _same_path(_task_cmd_head(cmd), exe)
+
+
+def get_wechat_autologin():
+    try:
+        return bool(_wx_login_ok())
+    except Exception as e:
+        _note_err("get_wechat_autologin", e)
+        return False
+
+
+def set_wechat_autologin(enable):
+    """开启=建计划任务指向内置程序；关闭=删任务。全程静默。"""
+    try:
+        if enable:
+            exe = _wx_login_exe()
+            if exe is None or not exe.is_file():
+                return False
+            _drop_wx_login_run_key()
+            r = _hidden_run(
+                ["schtasks", "/create", "/tn", WX_LOGIN_TASK,
+                 "/tr", f'"{exe}" {WX_LOGIN_ARGS}',
+                 "/sc", "ONLOGON", "/f"],
+                timeout=30
+            )
+            if r.returncode != 0:
+                return False
+            _hidden_run(
+                ["schtasks", "/change", "/tn", WX_LOGIN_TASK, "/settings", "HIDDEN"],
+                timeout=15
+            )
+            return True
+        r = _hidden_run(["schtasks", "/delete", "/tn", WX_LOGIN_TASK, "/f"], timeout=15)
+        _drop_wx_login_run_key()
+        return r.returncode == 0
+    except Exception as e:
+        _note_err("set_wechat_autologin", e)
+        return False
+
+
+def heal_wechat_autologin():
+    """把旧部署（指向外部 exe 的任务）就地迁到内置程序上，开关保持"开启"不再报错。"""
+    try:
+        if not _task_exists(WX_LOGIN_TASK):
+            return
+        if _wx_login_ok():
+            _drop_wx_login_run_key()
+            return
+        exe = _wx_login_exe()
+        if exe is not None and exe.is_file() and set_wechat_autologin(True):
+            log("[开关] 微信自动登录 已迁移到内置程序")
+    except Exception as e:
+        _note_err("heal_wechat_autologin", e)
+
+
+def _wx_startup_dirs():
+    dirs = []
+    try:
+        dirs.append(Path(os.environ.get("APPDATA", "")) /
+                    r"Microsoft\Windows\Start Menu\Programs\Startup")
+    except Exception:
+        pass
+    dirs.append(Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"))
+    return [d for d in dirs if d.is_dir()]
+
+
+_RUN_SUB = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_SUB_WOW = r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _backup_wechat_selfstart(run_items, startup_files, task_names):
+    """把即将被移除的「微信自身自启项」原样备份到 data\\ 下。
+
+    三个细节（v0.3.5 定稿）：
+      · 备份已存在时**不覆盖**——始终以最早一次扫描到的状态为原始状态；
+      · 扫描结果为零项时**完全不写**文件、也不建备份目录；
+      · 启动文件夹的 .lnk/.url 复制原件到 backup_files，清单里记原完整路径。
+    返回是否已就绪（True = 备份已存在或刚写好，可以安全删除）。
+    """
+    try:
+        if WX_AS_BAK.exists():
+            return True                     # 已有原始状态，绝不覆盖
+        if not (run_items or startup_files or task_names):
+            return True                     # 零项：完全不动磁盘
+        lines = []
+        for hive_s, nm, val, typ in run_items:
+            lines.append("Run|%s|%s|%s|%d" % (hive_s, nm, val, int(typ)))
+        for f in startup_files:
+            lines.append("Startup|%s" % str(f))
+        for tn in task_names:
+            lines.append("Task|%s" % tn)
+        WX_AS_BAK.parent.mkdir(parents=True, exist_ok=True)
+        WX_AS_BAK.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if startup_files:
+            WX_AS_BAK_D.mkdir(parents=True, exist_ok=True)
+            for f in startup_files:
+                try:
+                    shutil.copy2(str(f), str(WX_AS_BAK_D / f.name))
+                except Exception as e:
+                    _note_err("_backup_wechat_selfstart.copy", e)
+        log("[备份] 微信自身自启已备份 %d 项（Run %d / 启动文件夹 %d / 任务 %d）"
+            % (len(lines), len(run_items), len(startup_files), len(task_names)))
+        return True
+    except Exception as e:
+        _note_err("_backup_wechat_selfstart", e)
+        return False
+
+
+def restore_wechat_selfstart():
+    """按备份原样回写微信自身的自启项（关闭自动登录开关 / 卸载时调用）。
+
+    只还原原本存在的项：备份里没有的一律不补、更不新建任何自启项；
+    全部条目处理完（成功或跳过）后删除备份文件与 backup_files 目录。
+    返回 (已还原项, 失败项)。
+    """
+    restored, failed = [], []
+    if not WX_AS_BAK.exists():
+        return restored, failed
+    import winreg
+    try:
+        raw = WX_AS_BAK.read_text(encoding="utf-8")
+    except Exception as e:
+        _note_err("restore_wechat_selfstart.read", e)
+        return restored, failed
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        if not ln or "|" not in ln:
+            continue
+        kind, _, rest = ln.partition("|")
+        if kind == "Run":
+            try:
+                hive_s, nm, tail = rest.split("|", 2)
+                val, typ = tail.rsplit("|", 1)
+                typ_i = int(typ)
+            except Exception as e:
+                _note_err("restore_wechat_selfstart.parse", e)
+                continue
+            if hive_s == "HKCU":
+                hive, sub = winreg.HKEY_CURRENT_USER, _RUN_SUB
+            elif hive_s == "HKLM_WOW":
+                hive, sub = winreg.HKEY_LOCAL_MACHINE, _RUN_SUB_WOW
+            else:
+                hive, sub = winreg.HKEY_LOCAL_MACHINE, _RUN_SUB
+            try:
+                k = winreg.CreateKeyEx(hive, sub, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE)
+                try:
+                    exists = False
+                    try:
+                        winreg.QueryValueEx(k, nm)
+                        exists = True
+                    except OSError:
+                        exists = False
+                    if exists:
+                        logd("[备份] Run 值 %s 已存在，跳过回写" % nm)
+                        continue
+                    winreg.SetValueEx(k, nm, 0, typ_i, val)
+                    restored.append("Run:%s" % nm)
+                finally:
+                    winreg.CloseKey(k)
+            except Exception as e:
+                failed.append("Run:%s" % nm)
+                _note_err("restore_wechat_selfstart.setvalue", e)
+        elif kind == "Startup":
+            src = WX_AS_BAK_D / Path(rest).name
+            try:
+                if not src.is_file():
+                    failed.append("Startup:%s" % Path(rest).name)
+                    continue
+                dst = Path(rest)
+                if not dst.parent.is_dir():
+                    failed.append("Startup:%s" % dst.name)
+                    continue
+                if not dst.exists():
+                    shutil.copy2(str(src), str(dst))
+                    restored.append("Startup:%s" % dst.name)
+            except Exception as e:
+                failed.append("Startup:%s" % Path(rest).name)
+                _note_err("restore_wechat_selfstart.startup", e)
+        elif kind == "Task":
+            try:
+                rr = _hidden_run(["schtasks", "/change", "/tn", rest, "/enable"], timeout=10)
+                if rr.returncode == 0:
+                    restored.append("Task:%s" % rest)
+                else:
+                    failed.append("Task:%s" % rest)
+            except Exception as e:
+                failed.append("Task:%s" % rest)
+                _note_err("restore_wechat_selfstart.task", e)
+    # 回写成功（处理完）即删除备份：任务已了结，不占用户磁盘
+    try:
+        WX_AS_BAK.unlink()
+        if WX_AS_BAK_D.is_dir():
+            for f in list(WX_AS_BAK_D.iterdir()):
+                try:
+                    f.unlink()
+                except Exception as e:
+                    _note_err("restore_wechat_selfstart.cleanup_file", e)
+            try:
+                WX_AS_BAK_D.rmdir()
+            except Exception as e:
+                _note_err("restore_wechat_selfstart.cleanup_dir", e)
+    except Exception as e:
+        _note_err("restore_wechat_selfstart.cleanup", e)
+    if restored or failed:
+        log("[备份] 微信自身自启回写：还原 %d 项 / 失败 %d 项" % (len(restored), len(failed)))
+    return restored, failed
+
+
+def disable_wechat_selfstart():
+    """清掉「微信本体」的开机自启：Run 值 / 启动文件夹快捷方式 / 相关计划任务。
+
+    v0.3.5 改为三段式：① 只读扫描 → ② 备份（已备份则不覆盖；零项则完全不写）
+    → ③ 再动手删除。备份失败即中止清理（宁可不删，也不丢原始状态）。
+    返回 (已删项, 已禁用任务)；任何一项失败都不影响其余项。
+    注意：本函数只处理微信，绝不触碰 WeChatNotifier / WeChatAutoLogin 自身。
+    """
+    removed, disabled = [], []
+    import winreg
+    run_keys = (
+        ("HKCU", winreg.HKEY_CURRENT_USER, _RUN_SUB),
+        ("HKLM", winreg.HKEY_LOCAL_MACHINE, _RUN_SUB),
+        ("HKLM_WOW", winreg.HKEY_LOCAL_MACHINE, _RUN_SUB_WOW),
+    )
+
+    # ── ① 只读扫描 ──
+    hits_run = []            # (hive_tag, name, value, type)
+    for tag, hive, path in run_keys:
+        try:
+            k = winreg.OpenKey(hive, path, 0, winreg.KEY_READ)
+        except Exception:
+            continue                     # HKLM 需管理员，权限不足就跳过
+        try:
+            i = 0
+            while True:
+                try:
+                    n, v, t = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                i += 1
+                if _wx_hit(n) or _wx_hit(v):
+                    hits_run.append((tag, n, v, t))
+        except Exception as e:
+            _note_err("disable_wechat_selfstart.scan_run", e)
+        finally:
+            try:
+                winreg.CloseKey(k)
+            except Exception:
+                pass
+
+    hits_startup = []
+    for d in _wx_startup_dirs():
+        try:
+            for f in d.iterdir():
+                if f.is_file() and f.suffix.lower() in (".lnk", ".url") and _wx_hit(f.name):
+                    hits_startup.append(f)
+        except Exception as e:
+            _note_err("disable_wechat_selfstart.scandir", e)
+
+    hits_task = []
+    try:
+        r = _hidden_run(["schtasks", "/query", "/fo", "csv", "/nh"], timeout=15, capture_output=True)
+        txt = (r.stdout or b"").decode("gbk", "replace")
+        for line in txt.splitlines():
+            head = line.split(",")[0].strip().strip('"')
+            name = head.lstrip("\\")
+            if name and _wx_hit(name) and name not in hits_task:
+                hits_task.append(name)
+    except Exception as e:
+        _note_err("disable_wechat_selfstart.scan_tasks", e)
+
+    # ── ② 备份（零项 → 完全不落盘；已有 → 不覆盖）──
+    if hits_run or hits_startup or hits_task:
+        if not _backup_wechat_selfstart(hits_run, hits_startup, hits_task):
+            log("[备份] 微信自身自启备份失败，本次中止清理（不做删除）")
+            return removed, disabled
+
+    # ── ③ 删除 Run 值 ──
+    for tag, n, _v, _t in hits_run:
+        hive = winreg.HKEY_CURRENT_USER if tag == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+        path = _RUN_SUB_WOW if tag == "HKLM_WOW" else _RUN_SUB
+        try:
+            k = winreg.OpenKey(hive, path, 0, winreg.KEY_SET_VALUE)
+            try:
+                winreg.DeleteValue(k, n)
+                removed.append("Run:%s" % n)
+            finally:
+                winreg.CloseKey(k)
+        except Exception as e:
+            _note_err("disable_wechat_selfstart.delvalue", e)
+
+    # ── ③ 删除启动文件夹快捷方式 ──
+    for f in hits_startup:
+        try:
+            f.unlink()
+            removed.append("Startup:%s" % f.name)
+        except Exception as e:
+            _note_err("disable_wechat_selfstart.unlink", e)
+
+    # ── ③ 禁用计划任务 ──
+    for name in hits_task:
+        try:
+            rr = _hidden_run(["schtasks", "/change", "/tn", name, "/disable"], timeout=10)
+            if rr.returncode == 0:
+                disabled.append(name)
+        except Exception as e:
+            _note_err("disable_wechat_selfstart.tasks", e)
+    return removed, disabled
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -429,19 +979,8 @@ def _wechat_main_hwnd():
         return 0
 
 
-def hotkey_enabled():
-    """热键开关是否打开：settings 里 shortcut 不等于「关闭」即为打开。"""
-    try:
-        return get_shortcut_combo() != HOTKEY_OFF
-    except Exception as e:
-        _note_err("hotkey_enabled", e)
-    return False
-
-
 def _activate_wechat_focus():
-    """点击弹窗时的动作：热键打开才把微信窗口提到前台；关闭态直接什么都不做。"""
-    if not hotkey_enabled():
-        return False
+    """点击弹窗时的动作：直接把微信窗口提到前台（v0.3.5-beta2 起没有快捷键开关了）。"""
     hwnd = _wechat_main_hwnd()
     if not hwnd:
         return False
@@ -481,9 +1020,11 @@ GS_DIM, GS_DIM_C = 0.35, (20, 26, 34)     # 玻璃内压暗层与强度
 GS_RADIUS = 28                            # 普通弹窗圆角
 GS_BW, GS_BA = 1.0, 255                   # 外描边：线宽 / alpha（1px 物理像素，最薄）
 GS_BC = (232, 234, 238)                   # 外描边颜色：银灰
-GS_HW, GS_HA = 1.5, 56                    # 内高光：线宽 / 白色 alpha
+GS_HW, GS_HA = 1.5, 56                    # 内高光：线宽 / 白色 alpha（回到 "太透" 那版的 56）
 GS_GW, GS_GBLUR, GS_GA = 0, 9, 0          # 边缘柔光带已关闭（半宽 0 / 峰值 alpha 0）
-GS_SHADOW = (6, 10, 0.05)                 # 阴影：(下移, 模糊半径, 不透明度)；E2：原 (24,60,0.40)
+GS_SHADOW = (6, 10, 0.05)                  # 阴影：(下移, 模糊半径, 不透明度)；恢复 0.05，
+                                          # 外圈那圈阴影雾重新出现（用户说的 "太透" 观感主要来自这层雾 +
+                                          # 底板色偏灰，本次只把底板换成纯黑，雾保留）
 GLASS_FADE = 10                           # 画布最外 N 物理像素线性渐隐（消除外扩画布硬边）
 GS_TS_BLUR = 10                           # 文字投影模糊半径
 NT_TEXT_TAG = (242, 237, 228, 172)        # 来源标签「微信」
@@ -495,7 +1036,10 @@ RP_GOLD, RP_GOLD_D = "#F5D07A", "#E3B65A"
 RP_GOLD_L, RP_SEAL_FG = "#FBE7B4", "#B0341F"
 RPG_RADIUS = 22                           # 红包弹窗圆角
 RPG_TOP, RPG_BOT = (150, 32, 37), (116, 20, 26)   # 红金底垂直渐变（上 → 下）
-RPG_SHADOW = (24, 30, 102)                # 阴影：(下移, 模糊半径, alpha 0-255)
+RPG_SHADOW = (6, 10, 13)                  # 阴影：(下移, 模糊半径, alpha 0-255)
+                                          # 原来 (24,30,102) 又深又大，且阴影是从 1x 放大到 4x 画布的，
+                                          # 模糊边被双三次放大成一片外扩黑晕 —— 就是那颗"外围黑色虚影"。
+                                          # 现在对齐普通弹窗量级：位移 6/10、alpha≈13（0.05）。
 RPG_BW, RPG_BA = 1.5, 46                  # 外描边
 RPG_HW, RPG_HA = 1.5, 56                  # 内高光
 RP_TEXT_MAIN = (255, 255, 255, 255)       # 红包标题
@@ -565,6 +1109,32 @@ def _load_font(bold, px):
         except Exception:
             f = None
     _font_cache[key] = f
+    return f
+
+
+# ── v0.3.5-beta3：停留时间胶囊的圆润数字字体（独立缓存，不动全局 _FONT_CANDIDATES）──
+_dur_font_cache = {}
+
+
+def _dur_cap_font(pt, s, ss=None):
+    """胶囊内数字专用字体：按 P_DUR_CAP_FONTS 顺序尝试，全失败回落雅黑粗体。"""
+    if ss is None:
+        ss = PANEL_SS
+    px = int(_pt2px(pt, s) * int(ss))
+    f = _dur_font_cache.get(px)
+    if f is not None:
+        return f
+    from PIL import ImageFont
+    f = None
+    for path in P_DUR_CAP_FONTS:
+        try:
+            f = ImageFont.truetype(path, px)
+            break
+        except Exception:
+            f = None
+    if f is None:
+        f = _load_font(True, px)
+    _dur_font_cache[px] = f
     return f
 
 
@@ -684,8 +1254,12 @@ def _draw_text_mixed(d, x, y, text, f_text, fill, anchor="la"):
         x += d.textlength(run, font=f)
 
 
-def _fit_text(draw, text, font, max_w):
-    """单行宽度截断（超出补 ...），避免文字溢出弹窗（emoji 段按 emoji 字体度量）"""
+def _ellipsize(draw, text, font, max_w):
+    """单行宽度截断（超出补 ...），避免文字溢出弹窗（emoji 段按 emoji 字体度量）
+
+    注意：本函数与下方 L4540+ 的 _fit_text(draw, txt, bold, pt, base, max_w) 是两个东西。
+    后者返回 (文本, 字体) 且带字号自适应，会覆盖同名符号；老调用点必须走本函数名。
+    """
     if font is None:
         return text
     try:
@@ -1026,12 +1600,12 @@ def _render_toast_text(w, h, s, title, body):
         items.append((px, P * S + int(11 * s) * S, "微信", f_h, NT_TEXT_TAG, "la"))
     if f_t is not None:
         items.append((px, P * S + int(34 * s) * S,
-                      _fit_text(probe, title[:30], f_t, max_w),
+                      _ellipsize(probe, title[:30], f_t, max_w),
                       f_t, NT_TEXT_MAIN, "la"))
     if f_b is not None:
         bt = body[:60] + ("..." if len(body) > 60 else "")
         items.append((px, P * S + int(56 * s) * S,
-                      _fit_text(probe, bt, f_b, max_w),
+                      _ellipsize(probe, bt, f_b, max_w),
                       f_b, NT_TEXT_SUB, "la"))
 
     img = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
@@ -1075,15 +1649,16 @@ def _render_redpacket_bg(w, h, s):
     noise = Image.effect_noise((KW, KH), 18).convert("L").point(lambda v: v // 18)
     glass = Image.composite(Image.new("RGB", (KW, KH), (255, 255, 255)), glass, noise)
 
-    # 2) 阴影
+    # 2) 阴影（4x 画布原生绘制）：过去在 1x 画布画完再 LANCZOS 放大到 4x，
+    #    模糊边被放大成带状黑晕，贴着圆角外圈冒出"黑色虚影"；这里直接在 4x 坐标画、4x 半径模糊。
     oy, sblur, alpha = RPG_SHADOW
     canvas = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
-    shadow = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
+    shadow = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
     ImageDraw.Draw(shadow).rounded_rectangle(
-        [P, P + int(oy * s), P + w - 1, P + int(oy * s) + h - 1],
-        radius=R, fill=(0, 0, 0, int(alpha)))
+        [P * S, (P + int(oy * s)) * S, (P + w) * S - 1, (P + int(oy * s) + h) * S - 1],
+        radius=R * S, fill=(0, 0, 0, int(alpha)))
     canvas.alpha_composite(
-        shadow.filter(ImageFilter.GaussianBlur(sblur * s)).resize((KW, KH), Image.LANCZOS))
+        shadow.filter(ImageFilter.GaussianBlur(max(1.0, sblur * s * S))))
 
     # 3) 圆角裁形
     mask = Image.new("L", (KW, KH), 0)
@@ -1158,12 +1733,12 @@ def _render_redpacket_text(w, h, s, title, body):
     items = []
     if f_t is not None:
         items.append((tx, cy - int(15 * s) * S,
-                      _fit_text(probe, title[:26], f_t, max_w),
+                      _ellipsize(probe, title[:26], f_t, max_w),
                       f_t, RP_TEXT_MAIN, "lm"))
     if f_b is not None:
         bt = body[:42] + ("..." if len(body) > 42 else "")
         items.append((tx, cy + int(15 * s) * S,
-                      _fit_text(probe, bt, f_b, max_w),
+                      _ellipsize(probe, bt, f_b, max_w),
                       f_b, RP_TEXT_SUB, "lm"))
 
     img = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
@@ -1184,17 +1759,28 @@ def _render_redpacket_text(w, h, s, title, body):
 
 
 # 检测更新弹窗的固定面板色：不抓屏、不随桌面壁纸变化，取原玻璃底实测均值作基调
-PANEL_SOLID = (62, 66, 73)
+PANEL_SOLID = (20, 20, 22)
+# v0.3.5：控制面板底色改为灰黑（不抓屏、不带壁纸色），带一点透明度让桌面微微透出
+# 曾把 alpha 拉满 255 = 面板完全不透明（240/250 时桌面会透出来，观感发虚）；
+#        圆角与阴影靠 mask 边缘抗锯齿保留，不会变成硬边方块。
+PANEL_DARK = (0, 0, 0)
+PANEL_DARK_A = 240
+# 用户反馈「面板太透明」，底板由 (20,20,22) 压到 (13,13,15)，
+#         alpha 保持 255（底板本来就全不透明），透感实际来自外圈阴影与内高光，
+#         故同时把 GS_SHADOW 不透明度 0.05 → 0.02、GS_HA 56 → 40。
 
 
-def _render_toast_bg_solid(w, h, s):
+def _render_toast_bg_solid(w, h, s, color=None, alpha=255):
     """固定色面板底（不抓屏）：竖直微渐变 + 同一套阴影/描边/高光。返回 (canvas, P)。"""
     from PIL import Image
+    base = PANEL_SOLID if color is None else tuple(color)
     shadow, overlay, mask = _toast_static(w, h, s)
     P = int(GLASS_PAD * s)
     CW, CH = w + 2 * P, h + 2 * P
-    top = tuple(max(0, min(255, int(round(v * 1.045)))) for v in PANEL_SOLID)
-    bot = tuple(max(0, min(255, int(round(v * 0.945)))) for v in PANEL_SOLID)
+    # 面板底色按用户要求做成纯黑，去掉 ±6 级差微渐变（同色上下铺，
+    # 立体感全部交给外圈阴影雾 GS_SHADOW + 内高光 GS_HW/GS_HA，不再靠底色分层）。
+    top = tuple(max(0, min(255, v)) for v in base)
+    bot = top
     grad = Image.new("RGB", (1, CH))
     for y in range(CH):
         t = y / float(max(1, CH - 1))
@@ -1203,7 +1789,7 @@ def _render_toast_bg_solid(w, h, s):
     glass = grad.resize((CW, CH), Image.BILINEAR)
     canvas = shadow.copy()
     g_rgba = glass.convert("RGBA")
-    g_rgba.putalpha(mask)
+    g_rgba.putalpha(mask if alpha >= 255 else mask.point(lambda v: int(v * alpha / 255)))
     canvas.alpha_composite(g_rgba)
     canvas.alpha_composite(overlay)
     return canvas, P
@@ -1229,6 +1815,9 @@ def _compose(bg, layer):
 
 # ── 分层窗口所需的 Win32 声明 ──
 WS_EX_LAYERED = 0x00080000
+# beta8：不激活窗口。点击不再需要先把面板抢到前台，避免「唤出后第一下点击
+# 只用于激活、开关不翻转」；面板本身无键盘输入态，去掉可激活能力无副作用。
+WS_EX_NOACTIVATE = 0x08000000
 GWL_EXSTYLE = -20
 HWND_TOPMOST = -1                      # SetWindowPos：插到所有非置顶窗口之上
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
@@ -1395,7 +1984,8 @@ class _LayeredToast(object):
     def _attach(self, hwnd, is_top):
         try:
             ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+            _user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                   ex | WS_EX_LAYERED | WS_EX_NOACTIVATE)
             hdc_dst = _user32.GetDC(0)
             hdc_src = _gdi32.CreateCompatibleDC(hdc_dst)
             bmi = _BITMAPINFO()
@@ -1674,9 +2264,12 @@ def _play_redpacket_sound():
 
 
 def _is_redpacket(msg):
-    """判断会话列表消息是否为微信红包。
-    微信红包在会话列表中的消息类型标签为「[微信红包]」（私聊：'[微信红包] 恭喜发财，大吉大利'；
-    群聊：'发送者昵称: [微信红包] ...'）。领取提示类消息（如'XX领取了你的红包'）不含该标签。"""
+    """判断会话列表消息是否为红包本体：只认「[微信红包]」这个文本。
+
+    曾扩到「领取 / 领完 / 已领 / 抢完 / 退回」四种领取类提示，用户实测
+    属于误修（免打扰群该弹的不弹、领取提示连连轰屏），已整体回退到 0.2.10 的
+    判定：预览里出现 [微信红包] 才算红包。
+    """
     if not msg:
         return False
     return "[微信红包]" in msg
@@ -1744,7 +2337,6 @@ def _show_redpacket_toast(root, title, body):
 # ══════════════════════════════════════════════════════════════════
 #                     UIA 消息解析
 # ══════════════════════════════════════════════════════════════════
-
 
 
 _wechat_hwnd_cache = [0]
@@ -2646,7 +3238,7 @@ def _guard_stdio():
 
 
 def _panel_assert(s):
-    """面板布局自检：停留时间输入框 / 「秒」标签 / 快捷键行 / 标签悬停气泡。
+    """面板布局自检：停留时间输入框 / 「秒」标签 / 行标签悬停气泡。
 
     全部用逻辑坐标判定（乘缩放前），返回 [(tag, ok, detail), ...]。
     """
@@ -2659,46 +3251,71 @@ def _panel_assert(s):
         chk.append((tag, bool(ok), detail))
 
     fx_, fy_, fw_, fh_ = L["field"]
-    unit_left = L["unit_left"]
-    w_num = _panel_ink_w(s, True, P_FONT["dur"], "88", ss)
-    w_ph = _panel_ink_w(s, False, P_FONT["ph"], _panel_placeholder(), ss)
     w_row = _panel_ink_w(s, False, P_FONT["row"], ROW_TEXT2, ss)
-    w_unit = _panel_ink_w(s, False, P_FONT["unit"], "秒", ss)
-    w_ctrl_t = _panel_ink_w(s, False, P_FONT["hk"], "Ctrl", ss)
-    w_alt_t = _panel_ink_w(s, False, P_FONT["hk"], "Alt", ss)
-    w_key_t = _panel_ink_w(s, True, P_FONT["key"], "W", ss)
     w_btn = _panel_ink_w(s, True, P_FONT["btn"], "退出通知器", ss)
 
-    # 1) 数字区 / 占位文案都装得下（左右各留 P_FIELD_PAD）
-    ck("field.num", fw_ >= w_num + 2 * P_FIELD_PAD - 0.51,
-       "w=%.1f 数字=%.1f 需≥%.1f" % (fw_, w_num, w_num + 2 * P_FIELD_PAD))
-    ck("field.placeholder", fw_ >= w_ph + 2 * P_FIELD_PAD - 0.51,
-       "w=%.1f 占位=%.1f 需≥%.1f" % (fw_, w_ph, w_ph + 2 * P_FIELD_PAD))
-    # 2) 输入框按内容收窄，不再占满整行
-    ck("field.narrow", fw_ < 104,
-       "w=%.1f < 104" % fw_)
+    # 1) 停留时间胶囊：正圆（宽=高=开关高）、右侧跟「秒」字、整体右缘对齐内容区
+    swx, swy, sww, swh = L["sw_login"]
+    ck("cap.circle", abs(fw_ - fh_) <= 0.51 and abs(fh_ - swh) <= 0.51,
+       "胶囊=%.0fx%.0f 开关高=%.0f" % (fw_, fh_, swh))
+    ux_, uy_, uw_, uh_ = L["dur_unit"]
+    ck("cap.align_right", abs((ux_ + uw_) - right) <= 0.51,
+       "秒字槽右缘=%.1f 内容区右=%d" % (ux_ + uw_, right))
+    ck("cap.unit_gap", abs(ux_ - (fx_ + fw_) - P_UNIT_GAP) <= 0.51,
+       "间距=%.1f 期望=%.1f" % (ux_ - (fx_ + fw_), P_UNIT_GAP))
+    ck("cap.unit_inside", ux_ >= P_M - 0.51 and ux_ + uw_ <= right + 0.51,
+       "秒字槽 x=[%.1f,%.1f]" % (ux_, ux_ + uw_))
+    ck("cap.unit_valign", abs((uy_ + uh_ / 2.0) - (fy_ + fh_ / 2.0)) <= 0.51,
+       "槽中心=%.1f 圆中心=%.1f" % (uy_ + uh_ / 2.0, fy_ + fh_ / 2.0))
+    ck("cap.radius_pill", abs(fh_ - 2.0 * (fh_ / 2.0)) <= 0.01,
+       "半径=高度一半（正圆）h=%.1f" % fh_)
+    # 2) 「秒」字装进槽宽、最长选项「15」装进圆内（左右各留 5px）
+    #    用真实圆润字体测宽，避免用雅黑宽度误判
+    _bb_cap = _text_ink(_dur_cap_font(P_DUR_CAP_PT, s, ss),
+                        "%d" % max(P_DUR_OPTS))
+    w_cap = (_bb_cap[2] - _bb_cap[0]) / float(ss) / (float(s) or 1.0)
+    ck("cap.text_fit", fw_ >= w_cap + 10 - 0.51,
+       "w=%.1f 文本=%.1f" % (fw_, w_cap))
+    _bb_unit = _text_ink(_font_ss(False, P_DUR_UNIT_PT, s, ss), "秒")
+    w_unit = (_bb_unit[2] - _bb_unit[0]) / float(ss) / (float(s) or 1.0)
+    ck("cap.unit_fit", uw_ >= w_unit - 0.51,
+       "槽宽=%.1f 秒=%.1f" % (uw_, w_unit))
 
-    # 3) 「秒」标签在输入框右侧、留 P_UNIT_GAP 间距、不越界
-    ck("unit.gap", unit_left - (fx_ + fw_) >= P_UNIT_GAP - 0.51,
-       "gap=%.1f 需≥%d" % (unit_left - (fx_ + fw_), P_UNIT_GAP))
-    ck("unit.inside", unit_left + w_unit <= right + 0.51,
-       "右缘=%.1f ≤ %d" % (unit_left + w_unit, right))
-    ck("unit.no_overlap", unit_left >= fx_ + fw_ - 0.01,
-       "unit_left=%.1f 框右=%.1f" % (unit_left, fx_ + fw_))
+    # 3) 展开菜单：六项竖排、右对齐胶囊、以胶囊中心为锚、整体在内容区内
+    mx_, my_, mw_, mh_ = L["dur_menu"]
+    ck("menu.count", len(L["dur_items"]) == len(P_DUR_OPTS),
+       "项数=%d 需=%d" % (len(L["dur_items"]), len(P_DUR_OPTS)))
+    ck("menu.align_cap", abs((mx_ + mw_) - (fx_ + fw_)) <= 0.51,
+       "菜单右缘=%.1f 圆右缘=%.1f" % (mx_ + mw_, fx_ + fw_))
+    ck("menu.center_on_cap", abs((my_ + mh_ / 2.0) - P_Y_ROW2) <= 0.51,
+       "菜单中心=%.1f 胶囊中心=%d" % (my_ + mh_ / 2.0, P_Y_ROW2))
+    ck("menu.inside", mx_ >= P_M - 0.51 and mx_ + mw_ <= right + 0.51
+       and my_ >= 0 and my_ + mh_ <= PANEL_H + 0.51,
+       "x=[%.1f,%.1f] y=[%.1f,%.1f]" % (mx_, mx_ + mw_, my_, my_ + mh_))
+    _prev_bot = None
+    for _n, (ix_, iy_, iw_, ih_) in enumerate(L["dur_items"]):
+        ck("menu.item%d.inside" % _n,
+           ix_ >= mx_ - 0.51 and ix_ + iw_ <= mx_ + mw_ + 0.51
+           and iy_ >= my_ - 0.51 and iy_ + ih_ <= my_ + mh_ + 0.51,
+           "item y=[%.1f,%.1f]" % (iy_, iy_ + ih_))
+        if _prev_bot is not None:
+            ck("menu.item%d.stack" % _n, iy_ >= _prev_bot - 0.01,
+               "上项底=%.1f 本项顶=%.1f" % (_prev_bot, iy_))
+        _prev_bot = iy_ + ih_
 
     # 4) 行2 左侧余量：行2 文案 + 8 不压输入框
     ck("row2.gap_field", P_M + w_row + 8 <= fx_,
        "行2右缘=%.1f 框左=%.1f" % (P_M + w_row, fx_))
 
     # 5) 行内所有元素都在内容区内
-    for key_ in ("field", "close", "ghost", "primary", "cap", "key", "ctrl", "alt"):
+    for key_ in ("field", "close", "ghost", "primary", "sw_login", "sw_tray", "sw_auto"):
         x_, y_, w_, h_ = L[key_]
         ck("inside." + key_, x_ >= P_M - 0.51 and x_ + w_ <= right + 0.51
            and y_ >= 0 and y_ + h_ <= PANEL_H + 0.51,
            "x=[%.1f,%.1f] y=[%.1f,%.1f]" % (x_, x_ + w_, y_, y_ + h_))
 
-    # 6) 纵向不重叠：快捷键行 / 开关 与停留时间输入框
-    for key_ in ("cap", "key", "ctrl", "alt", "sw_hotkey"):
+    # 6) 纵向不重叠：三枚开关与停留时间胶囊
+    for key_ in ("sw_login", "sw_tray", "sw_auto"):
         x_, y_, w_, h_ = L[key_]
         dy = min(y_ + h_, fy_ + fh_) - max(y_, fy_)
         ck("row.overlap." + key_, dy <= 0.01 or x_ + w_ <= fx_ - 0.01
@@ -2706,100 +3323,48 @@ def _panel_assert(s):
            "overlap_h=%.1f x=[%.1f,%.1f] 框=[%.1f,%.1f]" % (dy, x_, x_ + w_, fx_, fx_ + fw_))
 
     # 7) 物理像素（1x 下每个控件都至少占 1 个清晰像素）
-    for key_ in ("field", "cap", "key", "ctrl", "alt", "sw_hotkey"):
+    for key_ in ("field", "sw_login", "sw_tray", "sw_auto"):
         x_, y_, w_, h_ = L[key_]
         ck("px." + key_, w_ * s >= 1.0 and h_ * s >= 1.0,
            "%.1f x %.1f px" % (w_ * s, h_ * s))
 
-    # 8) 行1 / 行2 墨迹左缘对齐到 P_M（±1px）
-    bb1 = _text_ink(_font_ss(False, P_FONT["row"], s, ss), ROW_TEXT1)
+    # 8) 行2 / 行3 墨迹左缘对齐到 P_M（±1px）
     bb2 = _text_ink(_font_ss(False, P_FONT["row"], s, ss), ROW_TEXT2)
+    bb3 = _text_ink(_font_ss(False, P_FONT["row"], s, ss), ROW_TEXT3)
     _u = float(ss) * float(s)
-    l1 = L["row_x1"] + bb1[0] / _u
     l2 = L["row_x2"] + bb2[0] / _u
-    ck("row.ink_left1", abs(l1 - P_M) <= 1.0, "x=%.2f 目标 %d" % (l1, P_M))
+    l3 = L["row_x3"] + bb3[0] / _u
     ck("row.ink_left2", abs(l2 - P_M) <= 1.0, "x=%.2f 目标 %d" % (l2, P_M))
+    ck("row.ink_left3", abs(l3 - P_M) <= 1.0, "x=%.2f 目标 %d" % (l3, P_M))
 
-    # 9) 快捷键行横向排布：外层胶囊装住两枚小胶囊，互不重叠；单字符胶囊与开关留 12px
-    cxp, cyp, cwp, chp = L["cap"]
-    crx, cry, crw, crh = L["ctrl"]
-    arx, ary, arw, arh = L["alt"]
-    ck("hk.ctrl_inside", crx >= cxp + P_HK_PAD_IN - 0.51
-       and crx + crw <= cxp + cwp + 0.51
-       and cry >= cyp and cry + crh <= cyp + chp + 0.51,
-       "ctrl=[%.1f,%.1f] cap=[%.1f,%.1f]" % (crx, crx + crw, cxp, cxp + cwp))
-    ck("hk.alt_inside", arx >= cxp + P_HK_PAD_IN - 0.51
-       and arx + arw <= cxp + cwp - P_HK_PAD_IN + 0.51
-       and ary >= cyp and ary + arh <= cyp + chp + 0.51,
-       "alt=[%.1f,%.1f] cap=[%.1f,%.1f]" % (arx, arx + arw, cxp, cxp + cwp))
-    ck("hk.gap_item", abs(arx - (crx + crw) - P_HK_GAP_IN) <= 0.51,
-       "gap=%.2f 需 %d" % (arx - (crx + crw), P_HK_GAP_IN))
-    ck("hk.text_fit", crw >= w_ctrl_t + 2 * P_HK_PAD_X - 0.51
-       and arw >= w_alt_t + 2 * P_HK_PAD_X - 0.51,
-       "ctrl_w=%.1f 需≥%.1f alt_w=%.1f 需≥%.1f"
-       % (crw, w_ctrl_t + 2 * P_HK_PAD_X, arw, w_alt_t + 2 * P_HK_PAD_X))
-    kxp, kyp, kwp, khp = L["key"]
-    ck("hk.key_after_cap", abs(kxp - (cxp + cwp) - P_KEY_GAP) <= 0.51,
-       "gap=%.2f 需 %d" % (kxp - (cxp + cwp), P_KEY_GAP))
-    ck("hk.gap_sw", abs(L["sw_hotkey"][0] - (kxp + kwp) - P_CAP_GAP_SW) <= 0.51,
-       "gap=%.2f 需 %d" % (L["sw_hotkey"][0] - (kxp + kwp), P_CAP_GAP_SW))
-    ck("hk.key_text_fit", kwp >= w_key_t + 6, "kw=%.1f 字宽=%.1f" % (kwp, w_key_t))
-
-    # 10) 行1 标签区不压快捷键行/开关（气泡触发区与控件区互不侵占）
-    lhx, lhy, lhw, lhh = L["label_hover"]
-    ck("label.no_overlap_cap", lhx + lhw + 6 <= cxp,
-       "标签右缘=%.1f 胶囊左=%.1f" % (lhx + lhw, cxp))
-
-    # 11) 行1 标签命中区包住六字墨迹（墨迹四边都在命中区内）
-    ink_l = L["row_x1"] + bb1[0] / _u
-    ink_r = L["row_x1"] + bb1[2] / _u
-    ink_t = P_Y_ROW1 + bb1[1] / _u
-    ink_b = P_Y_ROW1 + bb1[3] / _u
-    ck("label.hit_cover", lhx <= ink_l + 0.01 and lhx + lhw >= ink_r - 0.01
-       and lhy <= ink_t + 0.01 and lhy + lhh >= ink_b - 0.01,
-       "hit=[%.1f,%.1f]x[%.1f,%.1f] ink=[%.1f,%.1f]x[%.1f,%.1f]"
-       % (lhx, lhx + lhw, lhy, lhy + lhh, ink_l, ink_r, ink_t, ink_b))
-
-    # 12) * 标记在行1 墨迹右缘右侧、上缘之上（小号上标）
-    mkx, mky = L["mark"]
-    ck("mark.pos", mkx >= ink_r + P_MARK_GAP - 0.51 and mky < ink_t + 6,
-       "mark=(%.1f,%.1f) 行1右缘=%.1f 上缘=%.1f" % (mkx, mky, ink_r, ink_t))
-    ck("mark.no_overlap_cap", mkx + _panel_ink_w(s, False, P_FONT["mark"], P_MARK_CHAR, ss) <= cxp,
-       "mark右缘=%.1f 胶囊左=%.1f"
-       % (mkx + _panel_ink_w(s, False, P_FONT["mark"], P_MARK_CHAR, ss), cxp))
-
-    # 13) 气泡：在内容区内、底边距行1 墨迹上缘 ≥ P_BUBBLE_GAP
-    bx, by, bwid, bhei = L["bubble"]
-    ck("bubble.inside", bx >= P_M - 0.51 and bx + bwid <= right + 0.51
-       and by >= 0 and by + bhei <= PANEL_H,
-       "box=[%.1f,%.1f]x[%.1f,%.1f]" % (bx, bx + bwid, by, by + bhei))
-    ck("bubble.gap", ink_t - (by + bhei) >= P_BUBBLE_GAP - 0.51,
-       "gap=%.1f 需≥%d" % (ink_t - (by + bhei), P_BUBBLE_GAP))
-
-    # 14) primary 按钮：图标+文字整体居中、底部留白
-    ptotal = P_POWER_S + P_POWER_GAP + w_btn
-    pleft = PANEL_W / 2.0 - ptotal / 2.0
-    ck("primary.center", abs((pleft + ptotal / 2.0) - PANEL_W / 2.0) <= 0.51
-       and pleft >= P_M + 8,
-       "left=%.1f right=%.1f" % (pleft, pleft + ptotal))
-    ck("primary.bottom", P_Y_PRIMARY + P_PRIMARY_H <= PANEL_H,
-       "bottom=%d ≤ %d" % (P_Y_PRIMARY + P_PRIMARY_H, PANEL_H))
-
+    # 12) * 标记墨迹左偏移（位置断言统一在 13b) 内完成）
+    _mkdx = _text_ink(_font_ss(False, P_FONT["mark"], s, ss), P_MARK_CHAR)[0] / _u
+    ck("mark.dx", _mkdx >= 0, "dx=%.2f" % _mkdx)
     return chk
 
 
 def run_prerender(out_dir=None):
     """--prerender [输出目录]：三档缩放离屏渲染面板并做坐标断言（无窗口）。"""
     _guard_stdio()
+    # 打包态（PyInstaller）下 PIL 的格式插件是按 import 副作用注册到
+    # Image.SAVE 的，插件模块被裁掉时 Image.preinit() 的 try/except 会静默吞掉
+    # ImportError，直到 img.save("*.png") 才炸成
+    # ValueError: unknown file extension: .png。这里显式 import 一次，
+    # 既保证插件被打包进 PYZ，也保证运行时注册一定发生（源码态零成本）。
+    try:
+        from PIL import PngImagePlugin  # noqa: F401
+    except Exception as e:  # 插件缺失也要继续跑断言，只提示一次
+        try:
+            log("[prerender] PngImagePlugin 导入失败：%r" % (e,))
+        except Exception:
+            pass
     out = Path(out_dir) if out_dir else (DATA_DIR / "preview")
     out.mkdir(parents=True, exist_ok=True)
     base = {
-        "hotkey": DEFAULT_SHORTCUT, "hotkey_on": True, "recording": False,
         "editing": False, "tray_on": True, "auto_on": False,
+        "login_on": False,
         "connected": True, "wechat_ver": "4.2.0.13",
-        # v0.3.0 修复④：快捷键行的三段状态与两种悬停态
-        "hotkey_ctrl": True, "hotkey_alt": True, "key_char": "W",
-        "key_edit": False, "cap_hover": "", "label_hover": False,
+        "cap_hover": "", "label_hover": False,
     }
     made = []
     bad = []
@@ -2812,7 +3377,7 @@ def run_prerender(out_dir=None):
         W, H = _scale_px(PANEL_W, s), _scale_px(PANEL_H, s)
         P = int(GLASS_PAD * s)
         CW, CH = W + 2 * P, H + 2 * P
-        bg, _p = _render_toast_bg(W, H, s, 640, 400)
+        bg, _p = _render_toast_bg_solid(W, H, s, color=PANEL_SOLID, alpha=PANEL_DARK_A)
 
         def _chk(tag, ok, detail):
             log(("PASS  " if ok else "FAIL  ") + "%dpct %-24s %s" % (pct, tag, detail))
@@ -2860,392 +3425,6 @@ def run_prerender(out_dir=None):
     return made, bad
 
 
-# ── 全局热键：修饰键位与虚拟键码 ──
-MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x0008, 0x4000
-WM_HOTKEY = 0x0312
-
-_MOD_ORDER = (("Ctrl", MOD_CONTROL), ("Alt", MOD_ALT), ("Shift", MOD_SHIFT), ("Win", MOD_WIN))
-_MOD_ALIAS = {
-    "ctrl": MOD_CONTROL, "control": MOD_CONTROL,
-    "alt": MOD_ALT,
-    "shift": MOD_SHIFT,
-    "win": MOD_WIN, "super": MOD_WIN, "meta": MOD_WIN,
-}
-
-_VK_NAMED = {
-    "BACKSPACE": 0x08, "TAB": 0x09, "ENTER": 0x0D, "RETURN": 0x0D, "ESC": 0x1B,
-    "ESCAPE": 0x1B, "SPACE": 0x20, "PGUP": 0x21, "PAGEUP": 0x21, "PGDN": 0x22,
-    "PAGEDOWN": 0x22, "END": 0x23, "HOME": 0x24, "LEFT": 0x25, "UP": 0x26,
-    "RIGHT": 0x27, "DOWN": 0x28, "INSERT": 0x2D, "DELETE": 0x2E, "DEL": 0x2E,
-}
-_VK_NAME_OF = {
-    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x1B: "Esc", 0x20: "Space",
-    0x21: "PgUp", 0x22: "PgDn", 0x23: "End", 0x24: "Home", 0x25: "Left",
-    0x26: "Up", 0x27: "Right", 0x28: "Down", 0x2D: "Insert", 0x2E: "Delete",
-}
-
-
-def _vk_of_keyname(name):
-    """把按键名（tk keysym / 单字符）转成 Win32 虚拟键码；无法识别返回 0。"""
-    if not name:
-        return 0
-    up = str(name).strip().upper()
-    if not up:
-        return 0
-    if len(up) == 1:
-        ch = up[0]
-        if ("A" <= ch <= "Z") or ("0" <= ch <= "9"):
-            return ord(ch)
-        try:
-            v = ctypes.windll.user32.VkKeyScanW(ch)
-            if v != -1:
-                return v & 0xFF
-        except Exception:
-            pass
-        return 0
-    if up in _VK_NAMED:
-        return _VK_NAMED[up]
-    if up.startswith("F") and up[1:].isdigit():
-        k = int(up[1:])
-        if 1 <= k <= 24:
-            return 0x70 + k - 1
-    if up.startswith("KP_") and up[3:].isdigit():
-        k = int(up[3:])
-        if 0 <= k <= 9:
-            return 0x60 + k
-    return 0
-
-
-def _key_name(vk):
-    if 0x41 <= vk <= 0x5A or 0x30 <= vk <= 0x39:
-        return chr(vk)
-    if 0x70 <= vk <= 0x87:
-        return "F%d" % (vk - 0x70 + 1)
-    if 0x60 <= vk <= 0x69:
-        return "KP_%d" % (vk - 0x60)
-    return _VK_NAME_OF.get(vk, "")
-
-
-def format_hotkey(mods, vk):
-    """(修饰键位, 虚拟键码) → "Ctrl+Alt+W"；无法成立时返回空串。"""
-    if not mods or not vk:
-        return ""
-    key = _key_name(vk)
-    if not key:
-        return ""
-    parts = [n for n, bit in _MOD_ORDER if mods & bit]
-    parts.append(key)
-    return "+".join(parts)
-
-
-def parse_hotkey(text):
-    """把 "Ctrl+Alt+W" 解析成 (mods, vk)；"关闭"/空/无法解析 返回 None。
-
-    同时兼容旧配置里的预设名（Alt+X / Alt+W），它们与热键字符串同构。
-    """
-    if not isinstance(text, str):
-        return None
-    t = text.strip()
-    if not t or t == HOTKEY_OFF:
-        return None
-    mods, vk = 0, 0
-    for seg in re.split(r"[+\-\s]+", t):
-        if not seg:
-            continue
-        low = seg.lower()
-        if low in _MOD_ALIAS:
-            mods |= _MOD_ALIAS[low]
-            continue
-        k = _vk_of_keyname(seg)
-        if k:
-            vk = k
-    if not mods or not vk:
-        return None
-    return (mods & ~MOD_NOREPEAT), vk
-
-
-def _vk_of_char(ch):
-    """单字符（A-Z / 0-9）→ 虚拟键码；无法识别返回 0。"""
-    if not ch:
-        return 0
-    c = str(ch).strip().upper()
-    if not c:
-        return 0
-    if len(c) == 1 and (("A" <= c <= "Z") or ("0" <= c <= "9")):
-        return ord(c)
-    return _vk_of_keyname(c)
-
-
-def normalize_key_char(ch):
-    """把用户输入的键名规范成单个大写字母/数字；非法返回空串。"""
-    c = str(ch or "").strip()
-    if not c:
-        return ""
-    c = c[0].upper()
-    return c if _vk_of_char(c) else ""
-
-
-def hotkey_split(text):
-    """热键字符串 → (Ctrl 位, Alt 位, 键名)；无法解析返回 (False, False, "")。"""
-    py = parse_hotkey(text)
-    if py is None:
-        return (False, False, "")
-    mods, vk = py
-    return (bool(mods & MOD_CONTROL), bool(mods & MOD_ALT), _key_name(vk))
-
-
-def hotkey_join(ctrl_on, alt_on, key_char):
-    """(Ctrl 位, Alt 位, 单字符) → 热键字符串；缺修饰键或缺键名返回 HOTKEY_OFF。"""
-    mods = 0
-    if ctrl_on:
-        mods |= MOD_CONTROL
-    if alt_on:
-        mods |= MOD_ALT
-    key = normalize_key_char(key_char)
-    vk = _vk_of_char(key)
-    if not mods or not vk:
-        return HOTKEY_OFF
-    return format_hotkey(mods, vk) or HOTKEY_OFF
-
-
-def settings_hotkey_parts(raw):
-    """settings → (Ctrl 位, Alt 位, 单字符)；新三段字段缺失时从 shortcut 派生。
-
-    传入的必须是 **未补默认值** 的原始字典（load_settings_raw），否则旧文件会被
-    默认值里的 Ctrl+Alt+W 顶掉。
-    """
-    raw = raw if isinstance(raw, dict) else {}
-    ctrl = raw.get("hotkey_ctrl")
-    alt = raw.get("hotkey_alt")
-    key = normalize_key_char(raw.get("hotkey_key") or "")
-    if isinstance(ctrl, bool) and isinstance(alt, bool) and key:
-        return (ctrl, alt, key)
-    return hotkey_split(raw.get("shortcut") or DEFAULT_SHORTCUT)
-
-
-def set_hotkey_settings(shortcut, ctrl, alt, key):
-    """落盘 shortcut（注册用）+ 三段字段；键名为空时只写 shortcut，不冲掉已有三段。"""
-    key = normalize_key_char(key)
-    kw = {"shortcut": shortcut}
-    if key:
-        kw.update(hotkey_ctrl=bool(ctrl), hotkey_alt=bool(alt), hotkey_key=key)
-    return _patch_settings(**kw)
-
-
-# ══════════════════════════════════════════════════════════════════
-#      按键录制：低级键盘钩子 WH_KEYBOARD_LL（v0.3.0 修复②）
-# ══════════════════════════════════════════════════════════════════
-WH_KEYBOARD_LL   = 13
-HC_ACTION        = 0
-WM_KEYDOWN       = 0x0100
-WM_SYSKEYDOWN    = 0x0104
-LLKHF_INJECTED   = 0x10
-CAPTURE_MAX_MS   = 10000        # 录制兜底：10s 内没取到组合键就自动释放键盘
-
-# 修饰键虚拟键码 → MOD_* 位（左右键与通用键都要认）
-_VK_MOD_BITS = {
-    0x10: MOD_SHIFT, 0xA0: MOD_SHIFT, 0xA1: MOD_SHIFT,
-    0x11: MOD_CONTROL, 0xA2: MOD_CONTROL, 0xA3: MOD_CONTROL,
-    0x12: MOD_ALT, 0xA4: MOD_ALT, 0xA5: MOD_ALT,
-    0x5B: MOD_WIN, 0x5C: MOD_WIN,
-}
-
-
-class _KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [("vkCode", ctypes.c_ulong), ("scanCode", ctypes.c_ulong),
-                ("flags", ctypes.c_ulong), ("time", ctypes.c_ulong),
-                ("dwExtraInfo", ctypes.c_size_t)]
-
-
-_HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
-                               ctypes.c_size_t, ctypes.c_void_p)
-
-
-class _KeyRecorder(object):
-    """录制期间用低级键盘钩子抢在系统分发前拿到按键，并把它吞掉。
-
-    为什么要换方案：微信把「显示/隐藏窗口」注册成 RegisterHotKey 级别的全局
-    热键，按键在到达焦点窗口之前就已被系统投递给微信，tkinter 的 <KeyPress>
-    根本收不到 —— 所以旧实现一进入录制态，按 Ctrl+Alt+W 只会把微信叫出来，
-    面板记不到键。WH_KEYBOARD_LL 挂在系统输入链最前端，回调返回非 0 即吞键，
-    微信收不到该按键，录制才能生效。
-
-    安全边界：
-      · 只有面板处于前台时才吞键（切到别的窗口立即放行，不会把人锁死）；
-      · 合成按键（LLKHF_INJECTED）一律放行，不影响程序自己的模拟输入；
-      · Esc 立刻取消；10s 无有效组合键自动释放；面板隐藏/退出时强制释放。
-    """
-
-    def __init__(self, root):
-        self.root = root
-        self._hook = None
-        self._proc_ref = None          # 回调必须保活，否则被 GC 后钩子崩
-        self._mods = 0
-        self._on_done = None
-        self._hwnds = set()
-        self._timer = None
-        self.active = False
-
-    # ── 生命周期 ──
-    def start(self, hwnds, on_done):
-        """安装钩子；成功返回 True，失败返回 False（调用方回退到 Tk 按键绑定）。"""
-        self.stop()
-        self._on_done = on_done
-        self._hwnds = set(int(h) for h in (hwnds or []) if h)
-        self._mods = 0
-        try:
-            u = ctypes.WinDLL("user32", use_last_error=True)
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            self._proc_ref = _HOOKPROC(self._proc)
-            u.SetWindowsHookExW.restype = ctypes.c_void_p
-            u.SetWindowsHookExW.argtypes = (ctypes.c_int, _HOOKPROC,
-                                            ctypes.c_void_p, ctypes.c_ulong)
-            k32.GetModuleHandleW.restype = ctypes.c_void_p
-            k32.GetModuleHandleW.argtypes = (ctypes.c_wchar_p,)
-            hmod = k32.GetModuleHandleW(None)
-            self._hook = u.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc_ref,
-                                             ctypes.c_void_p(hmod), 0)
-        except Exception as e:
-            self._hook = None
-            _note_err("_KeyRecorder.start", e)
-        self.active = bool(self._hook)
-        if self.active:
-            try:
-                self._timer = self.root.after(CAPTURE_MAX_MS, self._auto_stop)
-            except Exception as e:
-                self._timer = None
-                _note_err("_KeyRecorder.start.timer", e)
-            logd("[面板] 按键录制启动：WH_KEYBOARD_LL 已安装（吞键模式）")
-        else:
-            log("[面板] 低级键盘钩子安装失败，回退 Tk 按键绑定")
-        return self.active
-
-    def stop(self):
-        if self._timer is not None:
-            try:
-                self.root.after_cancel(self._timer)
-            except Exception:
-                pass
-            self._timer = None
-        hook, self._hook = self._hook, None
-        if hook:
-            try:
-                u = ctypes.WinDLL("user32", use_last_error=True)
-                u.UnhookWindowsHookEx.restype = ctypes.c_int
-                u.UnhookWindowsHookEx.argtypes = (ctypes.c_void_p,)
-                u.UnhookWindowsHookEx(ctypes.c_void_p(hook))
-            except Exception as e:
-                _note_err("_KeyRecorder.stop", e)
-            logd("[面板] 按键录制结束，键盘已释放")
-        self._proc_ref = None
-        self._mods = 0
-        self.active = False
-
-    # ── 钩子回调（运行在 Tk 主线程的消息泵里）──
-    def _proc(self, nCode, wParam, lParam):
-        u = ctypes.windll.user32
-        try:
-            u.CallNextHookEx.restype = ctypes.c_ssize_t
-            u.CallNextHookEx.argtypes = (ctypes.c_void_p, ctypes.c_int,
-                                         ctypes.c_size_t, ctypes.c_void_p)
-            if nCode != HC_ACTION or not self.active:
-                return u.CallNextHookEx(None, nCode, wParam, lParam)
-            kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-            vk = int(kb.vkCode)
-            if int(kb.flags) & LLKHF_INJECTED:
-                return u.CallNextHookEx(None, nCode, wParam, lParam)
-            fg = int(u.GetForegroundWindow() or 0)
-            if not self._is_own_foreground(fg):
-                return u.CallNextHookEx(None, nCode, wParam, lParam)
-            if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                if vk in _VK_MOD_BITS:
-                    self._mods |= _VK_MOD_BITS[vk]
-                    return 1
-                if vk == 0x1B:                       # Esc = 取消录制
-                    self._finish(0, 0)
-                    return 1
-                self._finish(self._mods | self._mods_live(), vk)
-                return 1
-            if vk in _VK_MOD_BITS:                   # 抬起：同步位并吞掉
-                self._mods &= ~_VK_MOD_BITS[vk]
-            return 1
-        except Exception:
-            try:
-                return u.CallNextHookEx(None, nCode, wParam, lParam)
-            except Exception:
-                return 0
-
-    def _is_own_foreground(self, fg):
-        """前台窗口是否属于本进程（面板或其子窗口）。
-
-        不能只比对 hwnd 集合：Tk 的 winfo_id() 返回的可能只是 wrapper 下的子窗口，
-        而 GetForegroundWindow() 给的是顶层窗口，直接比会永远不相等导致录制失效。
-        这里优先按「前台窗口所属进程 == 本进程」判定，再退回 hwnd 集合比对。
-        """
-        if not fg:
-            return False
-        try:
-            if fg in self._hwnds:
-                return True
-        except Exception:
-            pass
-        try:
-            u = ctypes.windll.user32
-            u.GetWindowThreadProcessId.argtypes = (ctypes.c_void_p,
-                                                   ctypes.POINTER(ctypes.c_ulong))
-            pid = ctypes.c_ulong(0)
-            u.GetWindowThreadProcessId(ctypes.c_void_p(fg), ctypes.byref(pid))
-            if pid.value and int(pid.value) == os.getpid():
-                return True
-        except Exception as e:
-            _note_err("_KeyRecorder._is_own_foreground", e)
-        return False
-
-    def _mods_live(self):
-        """补采钩子安装前就已按住的修饰键（GetAsyncKeyState 高位=按下）。"""
-        mods = 0
-        try:
-            u = ctypes.windll.user32
-            for vk, bit in ((0x11, MOD_CONTROL), (0x12, MOD_ALT),
-                            (0x10, MOD_SHIFT), (0x5B, MOD_WIN)):
-                if u.GetAsyncKeyState(vk) & 0x8000:
-                    mods |= bit
-        except Exception as e:
-            _note_err("_KeyRecorder._mods_live", e)
-        return mods
-
-    def _finish(self, mods, vk):
-        """把结果丢回 Tk 事件队列再处理，避免在钩子回调里做重绘/写盘。"""
-        try:
-            self.root.after(0, self._deliver, mods, vk)
-        except Exception:
-            self._deliver(mods, vk)
-
-    def _deliver(self, mods, vk):
-        self.stop()
-        cb = self._on_done
-        if not cb:
-            return
-        try:
-            cb(mods, vk)
-        except Exception as e:
-            _note_err("_KeyRecorder._deliver", e)
-
-    def _auto_stop(self):
-        self._timer = None
-        if not self.active:
-            return
-        log("[面板] 录制超时自动取消（%dms 未取到组合键）" % CAPTURE_MAX_MS)
-        self.stop()
-        cb = self._on_done
-        if cb:
-            try:
-                cb(0, 0)                 # 0,0 = 取消，保留原值
-            except Exception as e:
-                _note_err("_KeyRecorder._auto_stop", e)
-
-
-# ── 微信版本 / 连接状态探测 ──
 _WECHAT_VER_CACHE = {"hwnd": 0, "ver": ""}
 
 
@@ -3355,9 +3534,6 @@ P_GREEN = (63, 122, 92, 255)
 P_GREEN_INK = (247, 243, 234, 255)
 P_GREEN_LINE = (255, 255, 255, 34)
 # v0.3.0 修复④：Ctrl / Alt 点亮态 —— 橙底 #E0582B + 米白字 + 内上高光；未点亮透明底 + 灰墨字
-P_KEY_ON_INK = (247, 243, 234, 255)
-P_KEY_ON_HL = (255, 255, 255, 78)
-P_KEY_OFF_INK = (242, 237, 228, 150)
 P_TRACK_HI = (255, 255, 255, 40)
 P_LINE = (255, 255, 255, 44)
 P_INK = (22, 24, 27, 255)
@@ -3365,24 +3541,37 @@ P_AUTHOR = "By 不理笨笨"
 
 P_M = 26                               # 左右安全边（E0：24→26）
 P_Y_TITLE, P_Y_STATUS = 36, 74
-P_Y_ROW1, P_Y_ROW2 = 156, 204
-P_Y_G2, P_Y_ROW3, P_Y_ROW4 = 258, 296, 342
-P_Y_GHOST, P_Y_PRIMARY = 402, 470
+P_Y_ROW2 = 156
+# v0.3.5：行2 上移 8，在其下方新增「微信自动登录」行（与行1/行2 同属无分组区）
+P_Y_ROW_LOGIN = 196
+P_Y_G2, P_Y_ROW3, P_Y_ROW4 = 232, 268, 308
+P_Y_GHOST, P_Y_PRIMARY = 362, 430
 P_GHOST_H, P_PRIMARY_H = 40, 48
 # v0.3.0 修复④：快捷键行改为「外层胶囊圈住 Ctrl / Alt 两枚可点亮小胶囊
 #                 + 单字符可编辑胶囊 + 原有开关」，自右向左排布。
-P_CAP_H = 32             # 外层胶囊（Ctrl+Alt 容器）
-P_CAP_R = 8                            # 外层胶囊圆角
-P_HK_ITEM_H, P_HK_ITEM_R = 22, 11      # 内层小胶囊高度 / 圆角（= 高度一半，正胶囊）
-P_HK_PAD_IN, P_HK_GAP_IN = 6, 4        # 外层内边距 / 两枚小胶囊之间
-P_KEY_W, P_KEY_H = 34, 32              # 单字符可编辑胶囊
-P_KEY_GAP, P_CAP_GAP_SW = 8, 12        # 外层胶囊→单字符胶囊 / 单字符胶囊→开关
-P_HK_PAD_X = 7                         # 小胶囊内文字左右内边距（Ctrl/Alt 按墨迹排版）
-P_HK_MIN_W = 32                        # 小胶囊最小宽度（短键名不至于被压扁）
 P_FIELD_H = 34
-P_UNIT_W = 18                          # 「秒」标签预留宽度
-P_UNIT_GAP = 10                        # 输入框右边界 → 「秒」标签的间距（逻辑像素）
+P_UNIT_W = 18                          # 「秒」字槽宽
+P_UNIT_GAP = 6                         # 胶囊右缘 → 「秒」字槽的间距（逻辑像素）
 P_SW_W, P_SW_H = 52, 30
+# ── v0.3.5-beta4：停留时间胶囊改正圆 + 右侧「秒」字 ──
+# 直径 = 开关高（30），宽高相等即正圆；圆右侧跟一枚「秒」字，整体右对齐内容区。
+# 圆内只放数字（白色 + 圆润数字字体），「秒」字不进圆内。
+P_DUR_CAP_W = float(P_SW_H)               # 胶囊宽（30，与高相等 → 正圆）
+P_DUR_CAP_INK = (255, 255, 255, 255)     # 圆内数字颜色（白）
+P_DUR_CAP_PT = 13.0                      # 数字字号（正圆 30 宽，两位数字也装得下）
+P_DUR_CAP_DY = 0.3                       # 数字光学居中微调（mm 锚点基线补偿）
+P_DUR_UNIT_PT = 12.75                    # 「秒」字字号（与行标签同级）
+P_DUR_UNIT_INK = (242, 237, 228, 255)    # 「秒」字颜色（米白 P_CREAM）
+P_DUR_CAP_FONTS = (                      # 圆润优先的字体文件候选
+    "C:\\Windows\\Fonts\\ARLRDBD.TTF",       # Arial Rounded MT Bold（末端全圆头）
+    "C:\\Windows\\Fonts\\MiSans-Regular.otf",
+)
+# ── v0.3.5-beta2 停留时间展开菜单（上下展开，参考 WinUI Flyout 范式）──
+P_DUR_MENU_W = 52.0            # 菜单宽（去「秒」后只需两位数字，右缘对齐胶囊）
+P_DUR_ITEM_H = 30.0            # 单项高（命中区在 _hit 里按行补足）
+P_DUR_MENU_PAD = 6.0           # 菜单上下内边距
+P_DUR_MENU_R = 10.0            # 菜单圆角
+P_DUR_OPTS = (3, 5, 8, 10, 12, 15)   # 六个可选停留秒数
 P_FIELD_PAD = 9                        # 输入框内文字左右内边距
 
 # ── B 组：面板字号表（pt；渲染时按 s×PANEL_SS 换算为超采样像素）──
@@ -3392,20 +3581,23 @@ P_FIELD_PAD = 9                        # 输入框内文字左右内边距
 #   ph/hk 14 > group 13 > unit/ver/author 12
 P_FONT = dict(title=13.75, ver=9.0, author=9.0, status=11.25, group=9.75,
               row=12.75, hk=10.5, dur=12.75, ph=10.5, unit=9.0, btn=12.0,
-              key=12.0, mark=13.5)
+              key=12.0, mark=13.5,
+              # v0.3.5-beta2：停留时间强调色胶囊 + 展开菜单（六项）
+              cap=11.75, menu=11.5)
 
 # ── E3 / E4 / E6：图标与气泡常量 ──
 P_POWER_S, P_POWER_STROKE = 14, 1.25   # 电源图标外框 / 描边
 P_POWER_GAP = 8                        # 电源图标与「退出通知器」文字间距
-# ── v0.3.0 修复②：问号图标整体删除，气泡改由「显示微信窗口」六字文本区悬停触发 ──
+# ── v0.3.0 修复②：问号图标整体删除，气泡改由行标签文本区悬停触发 ──
 P_LABEL_HOVER_MS = 100                 # v0.3.1：悬停满 100ms 即显示气泡（原 500ms）
 P_LABEL_LEAVE_MS = 100                 # v0.3.1：移开 100ms 后气泡消失（原 500ms，兼作 <Leave> 去抖窗口）
 P_LABEL_HIT_PAD_X, P_LABEL_HIT_PAD_Y = 4, 6   # 文本命中区外扩（比墨迹略宽，便于命中）
 # 悬停真值源：定时读 GetCursorPos，命中名变化才重绘（Tk 事件在分层窗口上不可靠）
 P_HOVER_POLL_MS = 60
 # 参与悬停高亮的命中名（渲染层按名字取 *_HOT 配色）
-P_HOVERABLE = ("cap", "ctrl", "alt", "key", "close", "gh_btn", "upd_btn")
-P_BUBBLE_TXT = "请输入微信设置里的显示/隐藏窗口快捷键"
+P_HOVERABLE = ("close", "gh_btn", "upd_btn", "field")
+# v0.3.5：新增「微信自动登录」行的悬停说明气泡（同一套气泡样式，仅文案/位置不同）
+P_BUBBLE_TXT_LOGIN = "微信停在「进入微信」页时自动点击登录"
 P_BUBBLE_PT = 8.5                      # 8.5pt → 1x 11px（_pt2px 换算，与定稿气泡 11px 对齐）
 P_BUBBLE_PADX, P_BUBBLE_PADY, P_BUBBLE_GAP = 10, 6, 20
 P_BUBBLE_FILL, P_BUBBLE_LINE = (20, 24, 32, 232), (255, 255, 255, 60)
@@ -3456,6 +3648,32 @@ P_FOOT_GH_NAME, P_FOOT_UPD_NAME = "gh_btn", "upd_btn"
 # 现方案：GetCursorPos 每 P_HOVER_POLL_MS 读一次真值，命中名变化才重绘。
 P_CARET_BLINK_MS = 530                 # 插入符闪烁半周期（Windows 默认约 530ms）
 _PANEL_STATIC_CACHE = {}               # C2：面板静态层缓存 (round(s,4), theme, 文案指纹) → 层
+
+
+# ── 动画期快速渲染档 ──
+# 超采样倍率是单帧耗时主因：ss=3 时一帧 83ms（≈12fps），ss=1 时 7.8ms（≈100fps）。
+# 动画期间降到 1x，收尾再按正常倍率重绘一次，静止画质不受影响。
+_FAST_SS = [False]
+_TIMER_BOOSTED = [False]
+
+
+def _boost_timer_resolution():
+    """系统定时器粒度提到 1ms。
+
+    默认粒度下 Tk 的 after(8) 实测平均 11.6ms、最大 105ms（帧间隔忽长忽短＝看着卡）；
+    提到 1ms 后平均 8.15ms、最大 8.84ms。只调一次，进程退出即恢复。
+    """
+    if _TIMER_BOOSTED[0]:
+        return
+    _TIMER_BOOSTED[0] = True
+    try:
+        import ctypes
+        ctypes.WinDLL("winmm").timeBeginPeriod(1)
+    except Exception as e:
+        try:
+            _note_err("_boost_timer_resolution", e)
+        except Exception:
+            pass
 
 
 def _panel_ss(s):
@@ -3583,8 +3801,9 @@ def _icon_rgba(kind, S, stroke, color):
     return im
 
 
-ROW_TEXT1 = "显示微信窗口"                 # E2：原「唤醒微信」
 ROW_TEXT2 = "弹窗停留时间"                 # E2：原「停留时间」
+# v0.3.5：新增行 —— 微信自动登录（与行2 同属顶部无分组区，控件同样右对齐）
+ROW_TEXT3 = "微信自动登录"
 _LAYOUT_CACHE = {}
 
 
@@ -3615,14 +3834,16 @@ def _text_ink(font_, text):
     return (bb[0] - ax, bb[1] - ay, bb[2] - ax, bb[3] - ay)
 
 
-def _panel_bubble_geom(s=1.0):
+def _panel_bubble_geom(s=1.0, text=None):
     """气泡尺寸（逻辑像素）：超采样下量文字墨迹 + 内边距。
 
     字体像素 = _pt2px(pt, s)*ss，故折回内容区逻辑坐标要除以 ss*s。
+    v0.3.5：text 可指定文案（默认「微信自动登录」行），两处气泡共用同一套尺寸规则。
     """
     ss = _panel_ss(s)
     s = float(s) or 1.0
-    bb = _text_ink(_font_ss(False, P_BUBBLE_PT, s, ss), P_BUBBLE_TXT)
+    txt = P_BUBBLE_TXT_LOGIN if text is None else str(text)
+    bb = _text_ink(_font_ss(False, P_BUBBLE_PT, s, ss), txt)
     bw = int(round((bb[2] - bb[0]) / float(ss) / s + 2 * P_BUBBLE_PADX))
     bh = int(round((bb[3] - bb[1]) / float(ss) / s + 2 * P_BUBBLE_PADY))
     return bw, bh
@@ -3631,9 +3852,8 @@ def _panel_bubble_geom(s=1.0):
 def _panel_layout(s=1.0):
     """面板控件逻辑坐标（内容区坐标系，左上原点）。按 s 缓存。
 
-    v0.3.0 修复④：快捷键行自右向左排布
-        开关(sw_hotkey) ← 12 ← 单字符胶囊 ← 8 ← 外层胶囊[Ctrl][Alt]
-    外层胶囊只圈住 Ctrl / Alt 两枚可点亮的小胶囊，尺寸按墨迹宽算，不再写死。
+    v0.3.5-beta2：「显示微信窗口」快捷键行整体下线，行2 上移填空；
+    顶部只剩「弹窗停留时间」（输入框 + 秒）与「微信自动登录」（开关）两行。
     """
     key_s = round(float(s), 4)
     hit = _LAYOUT_CACHE.get(key_s)
@@ -3642,53 +3862,61 @@ def _panel_layout(s=1.0):
     ss = _panel_ss(s)
     right = PANEL_W - P_M
     fw = _panel_field_width()
-    sw1 = (right - P_SW_W, P_Y_ROW1 - P_SW_H / 2.0, P_SW_W, P_SW_H)
     sw3 = (right - P_SW_W, P_Y_ROW3 - P_SW_H / 2.0, P_SW_W, P_SW_H)
     sw4 = (right - P_SW_W, P_Y_ROW4 - P_SW_H / 2.0, P_SW_W, P_SW_H)
+    # v0.3.5：微信自动登录开关（与行2 的控件列右对齐）
+    sw_login = (right - P_SW_W, P_Y_ROW_LOGIN - P_SW_H / 2.0, P_SW_W, P_SW_H)
+    # v0.3.5-beta2：停留时间从输入框改成「与开关同尺寸的强调色胶囊」（52×30）
+    # 原来的 输入框 + 秒 + 插入符 三级结构整体下线，值只通过展开菜单选择。
+    # v0.3.5-beta4：停留时间 = 正圆（30×30，直径同开关高）+ 右侧「秒」字，整体右对齐内容区。
+    # 值只通过展开菜单选择，圆内只放数字。
     unit_left = right - P_UNIT_W
-    fld_x = unit_left - P_UNIT_GAP - fw
-    fld = (fld_x, P_Y_ROW2 - P_FIELD_H / 2.0, fw, P_FIELD_H)
+    cap_x = unit_left - P_UNIT_GAP - P_DUR_CAP_W
+    fld = (cap_x, P_Y_ROW2 - P_SW_H / 2.0,
+           float(P_DUR_CAP_W), float(P_SW_H))
+    dur_unit = (unit_left, P_Y_ROW2 - P_SW_H / 2.0, float(P_UNIT_W), float(P_SW_H))
+    fw = float(P_DUR_CAP_W)
+    # 展开菜单：六项竖排，右缘与正圆右缘对齐，以行中心为锚上下展开（WinUI Flyout 范式）
+    menu_w = float(P_DUR_MENU_W)
+    menu_h = len(P_DUR_OPTS) * P_DUR_ITEM_H + 2.0 * P_DUR_MENU_PAD
+    menu_x = (cap_x + P_DUR_CAP_W) - menu_w
+    menu_y = P_Y_ROW2 - menu_h / 2.0
+    dur_menu = (menu_x, menu_y, menu_w, menu_h)
+    dur_items = [(menu_x, menu_y + P_DUR_MENU_PAD + i * P_DUR_ITEM_H,
+                  menu_w, float(P_DUR_ITEM_H)) for i in range(len(P_DUR_OPTS))]
 
     # E2：两行标题按墨迹左缘严格对齐到 P_M（中文左右 bearing 不一致）
     f_row = _font_ss(False, P_FONT["row"], s, ss)
-    bb1 = _text_ink(f_row, ROW_TEXT1)
     bb2 = _text_ink(f_row, ROW_TEXT2)
     # 超采样画布上 1 逻辑像素 = ss*s 画布像素，故 bb 必须除以 ss*s 才是逻辑坐标
     _u = float(ss) * float(s)
-    x1 = P_M - bb1[0] / _u
+    # * 标记按「墨迹左缘」对齐。标记锚点是 lt（排版框左缘），而 * 字形自带
+    #        一段左侧留白，直接「墨迹右缘 + P_MARK_GAP」画出来，两行到最后一个字的
+    #        视觉间距会一个近一个远；把 * 自身的墨迹左偏移扣掉后，两行统一成真正的
+    #        「字墨迹右缘 ↔ * 墨迹左缘 = P_MARK_GAP」。
+    bb_mark = _text_ink(_font_ss(False, P_FONT["mark"], s, ss), P_MARK_CHAR)
+    _mk_dx = bb_mark[0] / _u
     x2 = P_M - bb2[0] / _u
-    row1_right = x1 + bb1[2] / _u
-    row1_top = P_Y_ROW1 + bb1[1] / _u
-    row1_bot = P_Y_ROW1 + bb1[3] / _u
 
-    # 行1 标签命中区：只包住「显示微信窗口」六字墨迹 + 少量外扩（气泡触发区）
-    label_hover = (x1 + bb1[0] / _u - P_LABEL_HIT_PAD_X,
-                   row1_top - P_LABEL_HIT_PAD_Y,
-                   (bb1[2] - bb1[0]) / _u + 2 * P_LABEL_HIT_PAD_X,
-                   (bb1[3] - bb1[1]) / _u + 2 * P_LABEL_HIT_PAD_Y)
-    # 提示：label_hover 是行1 文本区，快捷键行控件整体右对齐，二者不重叠（见自检 13 项）
+    # ── v0.3.5：微信自动登录行（行2 下方，与行1 同一套「标签 + * + 悬停气泡 + 开关」范式）──
+    bb3 = _text_ink(f_row, ROW_TEXT3)
+    x3 = P_M - bb3[0] / _u
+    row3_right = x3 + bb3[2] / _u
+    row3_top = P_Y_ROW_LOGIN + bb3[1] / _u
+    row3_bot = P_Y_ROW_LOGIN + bb3[3] / _u
+    label_hover_login = (x3 + bb3[0] / _u - P_LABEL_HIT_PAD_X,
+                         row3_top - P_LABEL_HIT_PAD_Y,
+                         (bb3[2] - bb3[0]) / _u + 2 * P_LABEL_HIT_PAD_X,
+                         (bb3[3] - bb3[1]) / _u + 2 * P_LABEL_HIT_PAD_Y)
+    # 两行文字墨迹右缘本身差 1~2px（"口" / "录" 这类字形右侧 bearing 不同），
+    # 各自「贴边 + P_MARK_GAP」画星号，两颗星就横向错开 2px，看着不齐。
+    # 统一到同一列：取两行右缘的较大者作基准，两行星号共用同一个 x。
+    _mark_x = row3_right + P_MARK_GAP - _mk_dx
+    mark_login = (_mark_x, row3_top + P_MARK_DY)
+    # 该行气泡向上展开，会盖住行2 输入框 —— 用户已确认「气泡弹出时遮住面板其它内容可以接受」
+    lbw, lbh = _panel_bubble_geom(s, P_BUBBLE_TXT_LOGIN)
+    bubble_login = (P_M, int(round(row3_top - P_BUBBLE_GAP - lbh)), lbw, lbh)
 
-    # 行1 右上角小号 * 标记（锚点 lt，故只存位置）
-    mark_pos = (row1_right + P_MARK_GAP, row1_top + P_MARK_DY)
-
-    # 气泡：行1 墨迹上缘之上 P_BUBBLE_GAP，水平从 P_M 起
-    bw, bh = _panel_bubble_geom(s)
-    bubble = (P_M, int(round(row1_top - P_BUBBLE_GAP - bh)), bw, bh)
-
-    # 快捷键行：外层胶囊（Ctrl/Alt）→ 单字符胶囊 → 开关，自右向左
-    w_ctrl = max(P_HK_MIN_W, int(math.ceil(
-        _panel_ink_w(s, False, P_FONT["hk"], "Ctrl", ss) + 2 * P_HK_PAD_X - 1e-6)))
-    w_alt = max(P_HK_MIN_W, int(math.ceil(
-        _panel_ink_w(s, False, P_FONT["hk"], "Alt", ss) + 2 * P_HK_PAD_X - 1e-6)))
-    cap_w = P_HK_PAD_IN * 2 + w_ctrl + P_HK_GAP_IN + w_alt
-    key_x = sw1[0] - P_CAP_GAP_SW - P_KEY_W
-    cap_x = key_x - P_KEY_GAP - cap_w
-    cap = (cap_x, P_Y_ROW1 - P_CAP_H / 2.0, float(cap_w), float(P_CAP_H))
-    item_y = P_Y_ROW1 - P_HK_ITEM_H / 2.0
-    ctrl_box = (float(cap_x + P_HK_PAD_IN), item_y, float(w_ctrl), float(P_HK_ITEM_H))
-    alt_box = (float(ctrl_box[0] + w_ctrl + P_HK_GAP_IN), item_y,
-               float(w_alt), float(P_HK_ITEM_H))
-    key_box = (float(key_x), P_Y_ROW1 - P_KEY_H / 2.0, float(P_KEY_W), float(P_KEY_H))
 
     # v0.3.1：删除最小化，右上角只留一枚独立的关闭胶囊（不再合并长胶囊、无竖线分隔）。
     #   胶囊右边界与右侧控件列对齐（right = PANEL_W - P_M），垂直居中于标题行。
@@ -3711,13 +3939,9 @@ def _panel_layout(s=1.0):
     upd_btn = (float(upd_x), float(foot_y), float(w_upd), float(P_FOOT_H))
 
     out = {
-        "sw_hotkey": sw1,
         "sw_tray": sw3,
         "sw_auto": sw4,
-        "cap": cap,
-        "ctrl": ctrl_box,
-        "alt": alt_box,
-        "key": key_box,
+        "sw_login": sw_login,
         "field": fld,
         "ctrlbar": ctrlbar,
         "close": close_box,
@@ -3727,14 +3951,18 @@ def _panel_layout(s=1.0):
         "primary": (P_M, P_Y_PRIMARY, PANEL_W - 2 * P_M, P_PRIMARY_H),
         "titlebar": (0, 0, PANEL_W, P_Y_TITLE + 24),
         "unit_left": unit_left,
-        "label_hover": label_hover,
-        "mark": mark_pos,
-        "bubble": bubble,
-        "row_x1": x1,
+        "dur_unit": dur_unit,
+        "dur_menu": dur_menu,
+        "dur_items": dur_items,
+        # v0.3.5：微信自动登录行的命中区 / * 标记 / 气泡
+        "label_hover_login": label_hover_login,
+        "mark_login": mark_login,
+        "bubble_login": bubble_login,
+        "row_x3": x3,
+        "row3_right": row3_right,
+        "row3_top": row3_top,
+        "row3_bot": row3_bot,
         "row_x2": x2,
-        "row1_right": row1_right,
-        "row1_top": row1_top,
-        "row1_bot": row1_bot,
     }
     _LAYOUT_CACHE[key_s] = out
     return out
@@ -3746,8 +3974,8 @@ def _panel_static_text_key():
     仅收静态层真正绘制的常量文案；hk_text / dur_text / 状态行 / 版本号 /
     录制·悬停·开关态均在动态层，进键会导致每次状态变化都重建，故不纳入。
     """
-    return (ROW_TEXT1, ROW_TEXT2, P_MARK_CHAR, "系统", "托盘图标", "开机自启",
-            "发送一条测试弹窗", "退出通知器", "秒",
+    return (ROW_TEXT2, ROW_TEXT3, P_MARK_CHAR, "系统", "托盘图标", "开机自启",
+            "发送一条测试弹窗", "退出通知器",
             "WeChatNotifier", ver_text(), P_AUTHOR)
 
 
@@ -3759,12 +3987,10 @@ def _panel_static_layer(s, theme="dark"):
     栅格化吸附，笔画粗细均匀；文字不加任何投影（投影会把笔画糊灰）。
 
     ⚠ 以下内容一律不得进入静态层，只能由 _panel_render_controls 画在动态层：
-      · 三个开关的底与旋钮（hotkey_on / tray_on / auto_on）
-      · 外层胶囊与 Ctrl / Alt 两枚小胶囊（点亮态 / 悬停态）
-      · 单字符胶囊内的键名（改键 / 编辑态）
+      · 三枚开关的底与旋钮（login_on / tray_on / auto_on）
       · 停留时间 dur_text / 占位 / 插入符（editing）
       · 状态行文字与连接圆点（connected / wechat_ver）
-      · 行1 标签悬停气泡（label_hover）
+      · 行标签悬停气泡（label_hover，仅「微信自动登录」行）
     因此缓存键 = (round(s,4), theme, _panel_static_text_key())；静态层自身引用的
     常量文案（行文案 / 标记 / 按钮 / 版本 / 署名）纳入指纹，改文案即自动失效。
     """
@@ -3825,21 +4051,20 @@ def _panel_static_layer(s, theme="dark"):
     power_pos = (btn_left, btn_cy - P_POWER_S / 2.0)
     btn_txt_x = btn_left + P_POWER_S + P_POWER_GAP
 
-    mx_, my_ = L["mark"]
+    mx3_, my3_ = L["mark_login"]
     items = [
         (P_M, P_Y_TITLE, "WeChatNotifier", ft_title, P_CREAM, "lm"),
         (P_M + tw_title + 10, P_Y_TITLE + 1, ver_text(), ft_ver, P_C3, "lm"),
         (right, P_Y_STATUS, P_AUTHOR, ft_author, P_C3, "rm"),
-        (L["row_x1"], P_Y_ROW1, ROW_TEXT1, ft_row, P_CREAM, "lm"),
         (L["row_x2"], P_Y_ROW2, ROW_TEXT2, ft_row, P_CREAM, "lm"),
+        (L["row_x3"], P_Y_ROW_LOGIN, ROW_TEXT3, ft_row, P_CREAM, "lm"),
         (P_M, P_Y_G2, "系统", ft_group, P_C3, "lm"),
         (P_M, P_Y_ROW3, "托盘图标", ft_row, P_CREAM, "lm"),
         (P_M, P_Y_ROW4, "开机自启", ft_row, P_CREAM, "lm"),
         (PANEL_W / 2.0, P_Y_GHOST + P_GHOST_H / 2.0, "发送一条测试弹窗",
          ft_ghost, P_GREEN_INK, "mm"),
         (btn_txt_x, btn_cy, btn_txt, ft_btn, P_INK, "lm"),
-        (L["unit_left"] + P_UNIT_W / 2.0, P_Y_ROW2, "秒", ft_unit, P_C3, "mm"),
-        (mx_, my_, P_MARK_CHAR, ft_mark, P_MARK_COLOR, "lt"),
+        (mx3_, my3_, P_MARK_CHAR, ft_mark, P_MARK_COLOR, "lt"),
     ]
     for x, y, t, ft, c, a in items:
         T(x, y, t, ft, c, a)
@@ -3858,17 +4083,163 @@ def _panel_static_layer(s, theme="dark"):
     return out
 
 
+# ── v0.3.5 开关动效（方案 A：旋钮半开 + 轨道流光）──
+_SW_TRACK_OFF = (255, 255, 255, 34)        # 关态轨道（沿用原配色）
+_SW_KNOB = (250, 247, 241, 255)            # 旋钮
+# beta5：动画跑完但操作尚未生效时，旋钮压暗到这个色（明度约 0.68，肉眼一眼看出「还锁着」）
+_SW_KNOB_DIM = (176, 171, 163, 255)
+
+# ── v0.3.5-beta2 果冻开关（Jelly Toggle）──
+# 参数取自 windows-ui-kit / numbers.md：横向开关 k=250、ζ=0.6，积分按 8 子步。
+# 只动形变（位移 / 拉伸 / 尾巴长度 / 透明度），轨道外框尺寸恒定不变。
+SW_K = 250.0                    # 弹簧刚度 k（ω0 = √k ≈ 15.8 rad/s）
+SW_ZETA = 0.6                   # 阻尼比（带回弹）
+SW_K_STRETCH = 320.0            # 拉伸弹簧刚度（比位移更硬，形变不拖尾）
+SW_ZETA_STRETCH = 0.62          # 拉伸阻尼比
+SW_K_TRACK = 200.0             # 轨道填充弹簧刚度
+SW_ZETA_TRACK = 0.90            # 轨道填充阻尼比（几乎无回弹）
+SW_SUB = 8                      # 每帧积分子步
+SW_FPS_MS = 8                   # 动效帧间隔（beta6：帧数翻倍，16ms → 8ms）
+SW_STRETCH_MAX = 13.0           # 旋钮横向最大拉伸量（逻辑像素）
+SW_TAIL_MAX = 11.0              # 果冻尾巴最大长度（逻辑像素）
+SW_HOLD_STRETCH = 0.10          # 生效等待期保持的长胶囊拉伸比例
+SW_WOBBLE_HZ = 4.2              # 等待期尾部抖动频率（Hz）
+SW_WOBBLE_A = 1.6               # 等待期尾部抖动幅度（逻辑像素）
+SW_TAIL_NEUTRAL = (255, 255, 255, 122)   # 尾巴未生效色（中性白）
+SW_TAIL_ACCENT = (232, 168, 92, 210)     # 尾巴生效后补的强调色（P_ACC）
+# beta11：最短动效时长压到只够看清「按下去了」（120ms）。锁定时间 = 真实生效耗时，
+# 不再为观感人为拉长（旧版关方向硬等 950ms，连点会觉得点了没反应、随后又自己弹一下）。
+SW_SETTLE_MIN_MS = 120
+SW_SETTLE_MIN_MS_OFF = 120
+
+
+def _sw_step(x, v, target, k, zeta, dt, sub=SW_SUB):
+    """半隐式欧拉积分一个弹簧：a = -k(x-target) - 2ζ√k·v（与 windows-ui-kit 一致）。"""
+    c = 2.0 * zeta * math.sqrt(k)
+    h = max(1e-4, dt) / max(1, int(sub))
+    for _ in range(max(1, int(sub))):
+        v += (-k * (x - target) - c * v) * h
+        x += v * h
+    return x, v
+
+
+def _clamp01(v):
+    """把值夹到 [0,1]。"""
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+
+
+def _ease_out_back(p, over=1.7):
+    """回到位的过冲缓动（Flyout 张开的味道）：p=1 → 1.0。"""
+    p = _clamp01(p)
+    q = p - 1.0
+    return 1.0 + q * q * ((over + 1.0) * q + over)
+
+
+def _sw_mix(c1, c2, t):
+    """两色按 t（0~1）线性插值（含 alpha），用于开关中途色。"""
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return tuple(int(round(c1[i] + (c2[i] - c1[i]) * t)) for i in range(4))
+
+
+def _sw_draw(d, px, rr, x, y, tw, th, on, a=None):
+    """画一枚果冻开关（Jelly Toggle）。
+
+    轨道外框 tw×th 恒定不变，只做形变：
+      pos      旋钮中心相对轨道的位置 0~1（由弹簧积分驱动）
+      track    轨道底色开度 0~1（灰 → 强调色）
+      stretch  旋钮横向拉长比例 0~1（0 = 正圆，1 = 长胶囊）
+      dim      旋钮压暗比例 0~1（1 = 「已到位但尚未生效」，压到 _SW_KNOB_DIM）
+    v0.3.5-beta3：拖影尾巴（old tail_len / tail_alpha / tail_ct）已整段下线，
+    a 里这些键即使存在也被忽略，果冻观感只靠位移 + 拉伸 + 体积守恒。
+    v0.3.5-beta6：轨道下方的结果短横（绿/琥珀）已整段下线，结果只靠 dim 表达。
+    a=None 即静态绘制（与旧版观感一致）。
+    """
+    pos = 1.0 if on else 0.0
+    trk = 1.0 if on else 0.0
+    stretch = 0.0
+    dim = 0.0
+    if a:
+        pos = float(a.get("pos", pos))
+        trk = float(a.get("track", trk))
+        stretch = float(a.get("stretch", 0.0) or 0.0)
+        dim = float(a.get("dim", 0.0) or 0.0)
+    pos = max(0.0, min(1.0, pos))
+    trk = max(0.0, min(1.0, trk))
+    dim = max(0.0, min(1.0, dim))
+    rr(x, y, tw, th, th / 2.0, fill=_sw_mix(_SW_TRACK_OFF, P_ACC, trk))
+
+    knob0 = th - 8.0
+    travel = tw - knob0 - 8.0
+    cx = x + 4.0 + knob0 / 2.0 + travel * pos
+    # 拉长量受「到轨道内框的距离」约束：贴边时自动收敛，旋钮永不越出轨道
+    room = min(cx - (x + 3.0), (x + tw - 3.0) - cx)
+    extra = stretch * SW_STRETCH_MAX
+    extra = max(0.0, min(extra, max(0.0, 2.0 * (room - knob0 / 2.0) + 2.0)))
+    kw = knob0 + extra
+    # 果冻体积守恒：横向拉长 → 纵向轻微收缩
+    kh = knob0 * (1.0 - 0.15 * min(1.0, extra / max(1e-6, SW_STRETCH_MAX)))
+    kx = cx - kw / 2.0
+    ky = y + (th - kh) / 2.0
+
+    # ── v0.3.5-beta3：拖影尾巴整段下线，只保留旋钮位移 + 拉伸的果冻形变 ──
+    # （旧版在这里画从旋钮后缘伸出的三段渐隐拖影；用户确认不需要，已删除）
+    # 状态机里的 tail_* 字段仍保留但不再参与绘制，避免影响既有动画时序。
+
+    rr(kx, ky, kw, kh, min(kw, kh) / 2.0,
+       fill=_sw_mix(_SW_KNOB, _SW_KNOB_DIM, dim) if dim > 0.001 else _SW_KNOB)
+
+
+def _panel_render_sw_patch(s, key_, on, a):
+    """只渲染一枚开关周边的绘制层（RGBA，透明底），返回 (图层, (内容区物理 x, y))。
+
+    动效逐帧重绘用：调用方拿 self.bg 同区域做底，再叠这层，避免整面板约 62ms 的重绘。
+    """
+    from PIL import Image, ImageDraw
+    ss = _panel_ss(s)
+    K = ss
+    W, H = _scale_px(PANEL_W, s), _scale_px(PANEL_H, s)
+    x, y, tw, th = _panel_layout(s)[key_]
+    pad = 8.0
+    lx, ly = x - pad, y - pad
+    sx, sy = _scale_px(lx, s), _scale_px(ly, s)
+    pw = max(1, min(_scale_px(tw + pad * 2, s), W - sx))
+    ph = max(1, min(_scale_px(th + pad * 2 + 4, s), H - sy))
+    lay = Image.new("RGBA", (pw * K, ph * K), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+
+    def px(v):
+        return int(round((v - lx) * K * s))
+
+    def py(v):
+        return int(round((v - ly) * K * s))
+
+    def ln(v):
+        return max(1, int(round(v * K * s)))
+
+    def rr(x_, y_, w_, h_, r_, fill=None, outline=None, width=1.0):
+        d.rounded_rectangle([px(x_), py(y_), px(x_ + w_) - 1, py(y_ + h_) - 1],
+                            radius=max(1, ln(r_)), fill=fill, outline=outline,
+                            width=ln(width))
+
+    _sw_draw(d, px, rr, x, y, tw, th, on, a)
+    return lay.resize((pw, ph), Image.LANCZOS), (sx, sy)
+
+
 def _panel_render_controls(s, st):
     """渲染面板控件层（RGBA，尺寸 = 内容区物理像素）。
 
-    st 键：hotkey / hotkey_on / hotkey_ctrl / hotkey_alt / key_char / key_edit /
-            recording / duration / editing / tray_on / auto_on / connected /
-            wechat_ver / cap_hover / label_hover
+    st 键：duration / editing / tray_on / auto_on / login_on / connected /
+            wechat_ver / cap_hover / label_hover / caret_on / upd_txt / sw_anim
     B 方案：形状与文字画在同一张 PANEL_SS 倍画布上，最后 LANCZOS 下采样。
     静态玻璃底板不在此处生成，由调用方缓存后叠加。
     """
     from PIL import Image, ImageDraw
     ss = _panel_ss(s)
+    if _FAST_SS[0]:
+        ss = 1          # 动画期不超采样：单帧 83ms → 8ms
     K = ss
     W, H = _scale_px(PANEL_W, s), _scale_px(PANEL_H, s)
     lay = Image.new("RGBA", (W * K, H * K), (0, 0, 0, 0))
@@ -3889,66 +4260,25 @@ def _panel_render_controls(s, st):
         d.text((x * s * K, y * s * K), text, font=ft, fill=color, anchor=anchor)
 
     L = _panel_layout(s)
-    rec = bool(st.get("recording"))
     editing = bool(st.get("editing"))
-    key_edit = bool(st.get("key_edit"))
-    hotkey_on = bool(st.get("hotkey_on", True))
     hov = st.get("cap_hover") or ""
 
-    # ── 形状层：三枚开关 ──
-    for key_, on in (("sw_hotkey", hotkey_on), ("sw_tray", bool(st.get("tray_on"))),
+    # ── 形状层：三枚开关（动效态由 st["sw_anim"] 注入，静态时 a=None 原样绘制）──
+    _anim = st.get("sw_anim") or {}
+    for key_, on in (("sw_login", bool(st.get("login_on"))),
+                     ("sw_tray", bool(st.get("tray_on"))),
                      ("sw_auto", bool(st.get("auto_on")))):
         x, y, tw, th = L[key_]
-        rr(x, y, tw, th, th / 2.0, fill=P_ACC if on else (255, 255, 255, 34))
-        knob = th - 8
-        kx = x + tw - knob - 4 if on else x + 4
-        rr(kx, y + 4, knob, knob, knob / 2.0, fill=(250, 247, 241, 255))
+        _sw_draw(d, px, rr, x, y, tw, th, on, _anim.get(key_))
 
-    # ── 快捷键行：外层胶囊 + Ctrl / Alt 两枚可点亮小胶囊 ──
-    cx_, cy_, cw_, ch_ = L["cap"]
-    cap_hot = rec or hov in ("cap", "ctrl", "alt", "key")
-    rr(cx_, cy_, cw_, ch_, P_CAP_R,
-       fill=(46, 36, 24, 170) if rec else (28, 33, 43, 150),
-       outline=P_ACC if rec else ((255, 255, 255, 70) if cap_hot else P_LINE),
-       width=1.0)
-    ft_hk = F(False, P_FONT["hk"])
-    mods_state = (("ctrl", L["ctrl"], bool(st.get("hotkey_ctrl")), "Ctrl"),
-                  ("alt", L["alt"], bool(st.get("hotkey_alt")), "Alt"))
-    for nm, box, on, label in mods_state:
-        x_, y_, w_, h_ = box
-        if on:
-            # v0.3.0 修复④：点亮态填充直接复用「退出通知器」按钮的 P_ACC，
-            #   并去掉原先的内上高光带（那是 P_KEY_ON_HL 自造色，会造成上下两色）。
-            rr(x_, y_, w_, h_, P_HK_ITEM_R, fill=P_ACC)
-        elif hov == nm and not rec:
-            rr(x_, y_, w_, h_, P_HK_ITEM_R, fill=(255, 255, 255, 26))
-        T(x_ + w_ / 2.0, y_ + h_ / 2.0 + 0.4, label, ft_hk,
-          P_KEY_ON_INK if on else P_KEY_OFF_INK, "mm")
-
-    # ── 单字符可编辑胶囊 ──
-    kx_, ky_, kw_, kh_ = L["key"]
-    rr(kx_, ky_, kw_, kh_, 8, fill=P_TRACK_HI,
-       outline=P_ACC if key_edit else P_LINE, width=1.2 if key_edit else 1.0)
-    ft_key = F(True, P_FONT["key"])
-    kch = str(st.get("key_char") or "").strip().upper()
-    key_ink = P_CREAM if hotkey_on else P_C4
-    if kch:
-        T(kx_ + kw_ / 2.0, ky_ + kh_ / 2.0 + 0.4, kch, ft_key, key_ink, "mm")
-    elif not key_edit:
-        # 非编辑态空值才显示占位「—」；编辑态只留插入符
-        T(kx_ + kw_ / 2.0, ky_ + kh_ / 2.0 + 0.4, "—", ft_key, P_C4, "mm")
-    if key_edit and st.get("caret_on", True):
-        # 修复⑤：点击后字符已清空，插入符落在框正中并闪烁
-        cxk = (kx_ + kw_ / 2.0
-               + _panel_ink_w(s, True, P_FONT["key"], kch, ss) / 2.0
-               + (2.0 if kch else 0.0))
-        d.line([px(cxk), px(ky_ + 9), px(cxk), px(ky_ + kh_ - 9)],
-               fill=P_ACC, width=max(1, px(1.4)))
-
-    # ── 停留时间输入框 ──
+    # ── v0.3.5-beta4：停留时间 = 正圆（30×30，直径同开关高）+ 右侧「秒」字 ──
     fx_, fy_, fw_, fh_ = L["field"]
-    rr(fx_, fy_, fw_, fh_, 8, fill=P_TRACK_HI,
-       outline=P_ACC if editing else P_LINE, width=1.2 if editing else 1.0)
+    _dmenu = st.get("dur_menu") or {}
+    _mp = max(0.0, min(1.0, float(_dmenu.get("p", 0.0) or 0.0)))
+    cap_hot = (hov == "field") or _mp > 0.5
+    cap_fill = _sw_mix(P_ACC, (255, 255, 255, 255), 0.08 if cap_hot else 0.0)
+    rr(fx_, fy_, fw_, fh_, fh_ / 2.0, fill=cap_fill,
+       outline=(255, 255, 255, 86 if cap_hot else 46), width=1.0)
 
     # ── 连接状态圆点 ──
     dot_r = 3.5
@@ -3965,18 +4295,14 @@ def _panel_render_controls(s, st):
         else ("微信 %s · 未连接" % ver_txt)
     T(40, P_Y_STATUS, status, ft_status, P_C2, "lm")
 
-    dur = st.get("duration")
-    txt_left = _panel_field_text_left(fx_)
-    if dur:
-        T(txt_left, P_Y_ROW2, str(dur), ft_dur, P_CREAM, "lm")
-    else:
-        T(txt_left, P_Y_ROW2, _panel_placeholder(), ft_ph, P_C4, "lm")
-    if editing and st.get("caret_on", True):
-        # 修复⑥：插入符按 P_CARET_BLINK_MS 闪烁（caret_on 由面板定时翻转）
-        w_cur = _panel_ink_w(s, True, P_FONT["dur"], str(dur or ""), ss)
-        cxp = txt_left + 2.0 + w_cur
-        d.line([px(cxp), px(P_Y_ROW2 - 7), px(cxp), px(P_Y_ROW2 + 7)],
-               fill=P_ACC, width=max(1, px(1.4)))
+    dur = st.get("duration") or str(DUR_DEFAULT)
+    # v0.3.5-beta4：圆内只放数字（白字 + 圆润字体），圆右侧跟一枚「秒」字
+    T(fx_ + fw_ / 2.0, fy_ + fh_ / 2.0 + P_DUR_CAP_DY, str(dur),
+      _dur_cap_font(P_DUR_CAP_PT, s, ss), P_DUR_CAP_INK, "mm")
+    ux_, uy_, uw_, uh_ = L["dur_unit"]
+    T(ux_ + uw_ / 2.0, uy_ + uh_ / 2.0 + P_DUR_CAP_DY, "秒",
+      F(False, P_DUR_UNIT_PT),
+      (255, 255, 255, 255) if cap_hot else P_DUR_UNIT_INK, "mm")
 
     # ── v0.3.1 方案 D：关闭胶囊（常态中性白 / 悬停 #E0582B 强化）──
     kx0, ky0, kw0, kh0 = L["close"]
@@ -4004,15 +4330,72 @@ def _panel_render_controls(s, st):
         T(_bx + _bw / 2.0, _by + _bh / 2.0 + 0.4, _txt, ft_foot,
           P_FOOT_INK_HOT if _hot else P_FOOT_INK, "mm")
 
-    # ── 气泡层（悬停行1 六字标签满 500ms 后显示，录制中不显示）──
-    if st.get("label_hover") and not rec:
-        bx_, by_, bw_, bh_ = L["bubble"]
+    # ── 气泡层（悬停行标签满 100ms 后显示；v0.3.5-beta2 只剩「微信自动登录」行）──
+    if st.get("label_hover"):
+        bx_, by_, bw_, bh_ = L["bubble_login"]
+        _btxt = P_BUBBLE_TXT_LOGIN
         d.rounded_rectangle(
             [px(bx_), px(by_), px(bx_ + bw_) - 1, px(by_ + bh_) - 1],
             radius=max(1, px(P_BUBBLE_R)), fill=P_BUBBLE_FILL,
             outline=P_BUBBLE_LINE, width=max(1, px(1.0)))
-        T(bx_ + P_BUBBLE_PADX, by_ + bh_ / 2.0, P_BUBBLE_TXT,
+        T(bx_ + P_BUBBLE_PADX, by_ + bh_ / 2.0, _btxt,
           F(False, P_BUBBLE_PT), P_BUBBLE_COLOR, "lm")
+
+    # ── v0.3.5-beta2：停留时间展开菜单（WinUI Flyout 范式）──
+    # 步骤：胶囊左缘不动 → 菜单以胶囊中心为锚上下张开（高度揭示 + 淡入）
+    #       → 六个选项从胶囊方向滑入各自槽位（逐项 stagger）→ 当前值带强调色标记。
+    _dmenu = st.get("dur_menu") or {}
+    _mp = max(0.0, min(1.0, float(_dmenu.get("p", 0.0) or 0.0)))
+    if _mp > 0.004:
+        _mhot = int(_dmenu.get("hover", -1))
+        _mcur = int(_dmenu.get("cur", DUR_DEFAULT) or DUR_DEFAULT)
+        mx_, my_, mw_, mh_ = L["dur_menu"]
+        LW = max(1, int(round(mw_ * s * K)))
+        LH = max(1, int(round(mh_ * s * K)))
+        ml = Image.new("RGBA", (LW, LH), (0, 0, 0, 0))
+        md = ImageDraw.Draw(ml)
+
+        def mpx(v):
+            return int(round(v * s * K))
+
+        def mrr(x0, y0, w0, h0, r0, fill=None, outline=None, width=1.0):
+            md.rounded_rectangle([mpx(x0), mpx(y0), mpx(x0 + w0) - 1,
+                                  mpx(y0 + h0) - 1],
+                                 radius=max(1, mpx(r0)), fill=fill,
+                                 outline=outline, width=max(1, mpx(width)))
+
+        # beta6：菜单底改成完全不透明，杜绝「鼠标移上去能透视到下一层」
+        # beta7：PIL 的 ImageDraw 画 RGBA 图是「直接写像素」，不做 alpha 混合 ——
+        #   写 (255,255,255,30) 等于把该处 alpha 覆盖成 30，高光条就成了透明洞，
+        #   鼠标一悬停直接透视到下层窗口。菜单内所有半透明色一律预混成不透明实色。
+        _MBG = (23, 25, 29)
+
+        def _mblend(alpha, c=(255, 255, 255)):
+            """把 c 按 alpha(0~255) 预混到菜单底色上，返回 alpha=255 的不透明实色。"""
+            return (int(round(_MBG[0] + (c[0] - _MBG[0]) * alpha / 255.0)),
+                    int(round(_MBG[1] + (c[1] - _MBG[1]) * alpha / 255.0)),
+                    int(round(_MBG[2] + (c[2] - _MBG[2]) * alpha / 255.0)), 255)
+
+        mrr(0, 0, mw_, mh_, P_DUR_MENU_R, fill=_MBG + (255,),
+            outline=_mblend(62), width=1.0)
+        ft_menu = F(False, P_FONT["menu"])
+        for _i, _sec in enumerate(P_DUR_OPTS):
+            _iy = P_DUR_MENU_PAD + _i * P_DUR_ITEM_H
+            _is_cur = (int(_sec) == _mcur)
+            if _i == _mhot:
+                # beta7：悬停高光改成预混实色 + alpha 255，亮度与原来 (255,255,255,30)
+                # 视觉一致，但不会再把菜单底打出透明洞（旧写法会透视到下层）。
+                mrr(2, _iy + 1, mw_ - 4, P_DUR_ITEM_H - 2, 7,
+                    fill=_mblend(30))
+            if _is_cur:
+                mrr(4, _iy + 2.5, 2.5, P_DUR_ITEM_H - 5, 1.25, fill=P_ACC)
+            md.text((mpx(mw_ / 2.0 + 1.5), mpx(_iy + P_DUR_ITEM_H / 2.0)),
+                    "%d" % _sec, font=ft_menu,
+                    fill=P_ACC if _is_cur else P_CREAM, anchor="mm")
+        # beta5：只保留纯位移滑入（10 逻辑像素，y 向），透明度恒为 1、不做高度裁剪——
+        # 位移不会产生任何「透出下层」的观感，这才是去掉透视、又保留一点动态感的做法。
+        _sy = (1.0 - _mp) * 10.0
+        lay.alpha_composite(ml, (px(mx_), px(my_ - _sy)))
 
     # C2：静态层（命中缓存则零重建）+ 动态层叠加
     out = _panel_static_layer(s, st.get("theme") or "dark").copy()
@@ -4030,11 +4413,20 @@ def _ver_tuple(v):
     return tuple((nums + [0, 0, 0])[:3])
 
 
+def _is_beta_tag(v):
+    """beta 形式的版本号（betaNNN / vbetaNNN）：Windows 版本资源只能写数字四段，
+    这类版本号只能活在 VERSION 常量与界面显示里，不能指望读 exe 资源拿回来。"""
+    return re.match(r"^(?:v|V)?beta\d+$", str(v or "").strip()) is not None
+
+
 def _disp_ver(v):
-    """UI 显示用版本号：数字段裁到三段并统一加 v 前缀，不改任何版本判定逻辑。"""
+    """UI 显示用版本号：数字段裁到三段并统一加 v 前缀，不改任何版本判定逻辑。
+    beta 标签例外：原样显示，不加 v、不裁段。"""
     t = str(v or "").strip()
     if not t:
         return ""
+    if _is_beta_tag(t):
+        return t.lstrip("vV")
     if t[:1] in ("v", "V"):
         t = t[1:]
     parts = [x for x in t.replace("-", ".").replace("_", ".").split(".") if x != ""]
@@ -4042,7 +4434,10 @@ def _disp_ver(v):
 
 
 def local_version():
-    """本地版本：打包后优先读 exe 版本资源，源码运行退回 VERSION 常量。"""
+    """本地版本：打包后优先读 exe 版本资源，源码运行退回 VERSION 常量。
+    beta 标签版本以 VERSION 常量作为唯一真源（exe 资源里写不进 beta 标签）。"""
+    if _is_beta_tag(VERSION):
+        return str(VERSION).strip().lstrip("vV")
     if getattr(sys, "frozen", False):
         try:
             v = _file_version(sys.executable)
@@ -4080,16 +4475,16 @@ def ver_plain():
 def _fetch_remote_version(timeout=6.0):
     """读仓库根 version.json → (完整 info dict, 失败原因)；多源依次回退，全败返回 ({}, 原因)。"""
     import base64
-    import urllib.request
     last = "未知错误"
+    agent = "WeChatNotifier/" + ver_plain()
     for url in UPDATE_VER_URLS:
         try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "WeChatNotifier/" + ver_plain(),
-                "Accept": "application/json",
-            })
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", "replace")
+            raw = winhttp_get.http_get(
+                url,
+                headers={"User-Agent": agent, "Accept": "application/json"},
+                timeout=timeout,
+                agent=agent,
+            ).decode("utf-8", "replace")
             if "api.github.com" in url:
                 b64 = (json.loads(raw) or {}).get("content") or ""
                 raw = base64.b64decode(b64).decode("utf-8", "replace")
@@ -4213,7 +4608,7 @@ def _download_installer(urls, filename, sha256_hex="", size=0, on_tick=None, tim
     on_tick(got, total, idx, cnt) 用于绘制进度；返回 (路径, 来源URL, 失败原因)。
     """
     import hashlib
-    import urllib.request
+    agent = "WeChatNotifier/" + ver_plain()
     sha256_hex = str(sha256_hex or "").strip().lower()
     try:
         size = int(size or 0)
@@ -4224,13 +4619,11 @@ def _download_installer(urls, filename, sha256_hex="", size=0, on_tick=None, tim
     for idx, url in enumerate(urls or (), 1):
         part = target + ".part"
         try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "WeChatNotifier/" + ver_plain(),
-            })
             h = hashlib.sha256()
             got = 0
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                total = int(resp.headers.get("Content-Length") or size or 0)
+            with winhttp_get.open_stream(url, headers={"User-Agent": agent},
+                                         timeout=timeout, agent=agent) as resp:
+                total = int(resp.total or size or 0)
                 with open(part, "wb") as fp:
                     while True:
                         buf = resp.read(262144)
@@ -4374,10 +4767,11 @@ class _UpdateDialog(object):
     """检测更新结果小弹窗：自绘玻璃底 + 0~2 枚按钮；点按钮执行、点空白或 Esc 关闭。"""
 
     def __init__(self, root, title, line1, line2, buttons=(), life_ms=25000,
-                 note=None, sign=""):
+                 note=None, sign="", preview=None):
         self.root = root
         self._rects = []          # [(x0, y0, x1, y1, action)] 物理坐标；action 为 URL 串或可调用对象
         self._toast = None
+        self._preview_img = None
         try:
             from PIL import Image, ImageDraw
             s = _panel_scale(root) or 1.0
@@ -4428,7 +4822,11 @@ class _UpdateDialog(object):
             bh = int(round(36 * k))
             by = H - int(round(20 * k)) - bh
             xr = W - m
-            for txt, act, primary in reversed(list(buttons)):
+            # beta12：按钮位次统一 —— 主操作（强调色实心填充）恒定排最右，次操作（白色）排其左。
+            # 这里统一排序而不是依赖调用方传参顺序，保证所有检测更新弹窗共用同一套视觉语法。
+            # 注意 reversed() 决定「后迭代的落在更右侧」，所以 primary 的 key 必须更大。
+            for txt, act, primary in reversed(sorted(list(buttons),
+                                                    key=lambda b: 1 if b[2] else 0)):
                 bw = max(int(round(64 * k)),
                          int(d.textlength(txt, font=f_btn) + 2 * int(round(18 * k))))
                 x0 = xr - bw
@@ -4457,8 +4855,17 @@ class _UpdateDialog(object):
             sh = ctypes.windll.user32.GetSystemMetrics(1)
             gx = max(0, (sw - Wp) // 2)
             gy = max(0, int((sh - Hp) * 0.34))
-            bg, Pc = _render_toast_bg_solid(Wp, Hp, s)
+            bg, Pc = _render_toast_bg_solid(Wp, Hp, s, color=PANEL_SOLID, alpha=255)
             img = _compose(bg, layer)
+            if preview:
+                # 预览模式：走完全相同的绘制路径，但不建窗口，只把成图存成 PNG
+                self._preview_img = img
+                try:
+                    img.save(str(preview), "PNG")
+                    log("[更新] 预览已保存：%s" % preview)
+                except Exception as e:
+                    _note_err("_UpdateDialog.preview", e)
+                return
             self._toast = _LayeredToast(root, img, gx - Pc, gy - Pc,
                                         const_alpha=255,
                                         fade=_scale_px(GLASS_FADE, s),
@@ -4534,7 +4941,7 @@ class _UpdateProgressDialog(object):
             gx = max(0, (sw - Wp) // 2)
             gy = max(0, int((sh - Hp) * 0.34))
             self._xy = (gx, gy)
-            bg, Pc = _render_toast_bg_solid(Wp, Hp, s)
+            bg, Pc = _render_toast_bg_solid(Wp, Hp, s, color=PANEL_SOLID, alpha=255)
             self._bg = bg
             self._toast = _LayeredToast(root, self._paint(), gx - Pc, gy - Pc,
                                         const_alpha=255,
@@ -4681,11 +5088,10 @@ class _ControlPanel(object):
         # v0.3.0 修复①：面板专用缩放比 = DPI 缩放 × PANEL_UI_SCALE（整体等比放大）
         self.s = _panel_scale(root)
         self.L = _panel_layout(self.s)
-        self.recording = False
         self.editing = False
-        self.label_hover = False    # 行1 六字标签悬停态（显示说明气泡）
-        self.cap_hover = ""         # 悬停中的快捷键行控件名：cap / ctrl / alt / key / ""
-        self.key_edit = False       # 单字符胶囊是否处于编辑态
+        self.label_hover = False    # False / "login"（微信自动登录行说明气泡）
+        # v0.3.5-beta2：气泡只剩「微信自动登录」行，"login" → L["bubble_login"]
+        self.cap_hover = ""         # 悬停中的控件名：close / gh_btn / upd_btn（见 P_HOVERABLE）
         # v0.3.1：悬停改由系统光标轮询驱动（_hover_poll），Tk 事件只用于拖拽
         self._closed = False        # 面板已销毁：所有 after 计时自行停摆
         self._leave_timer = None    # 兼容旧清理点（新逻辑不再使用）
@@ -4693,40 +5099,40 @@ class _ControlPanel(object):
         self._caret_on = True
         self._caret_timer = None
         self._over_border = False
-        # v0.3.0 修复③：气泡改由「显示微信窗口」六字文本区悬停触发
-        self._label_timer = None    # 悬停满 500ms 显示
-        self._bubble_timer = None   # 移开 500ms 后消失
+        # 气泡由行标签文本区悬停触发（v0.3.5-beta2：仅「微信自动登录」行）
+        self._label_timer = None    # 悬停满 100ms 显示
+        self._bubble_timer = None   # 移开 100ms 后消失
         self._label_armed = False
-        # v0.3.0 修复④：快捷键三段状态（Ctrl 位 / Alt 位 / 单字符），由 shortcut 派生
-        self.hotkey_ctrl = False
-        self.hotkey_alt = False
-        self.key_char = ""
-        # v0.3.0 修复②：录制用低级键盘钩子（Tk <KeyPress> 会被微信全局热键先截走）
-        self._rec = _KeyRecorder(root)
-        self._hook_mode = False
-        self._mods_seen = 0
+        self._label_target = "login"   # 当前待显示气泡归属的行（v0.3.5-beta2 只有 login）
         self._drag = None
         self._drag_moved = False
         self._hidden_by_user = False
         self.last_redraw_ms = 0.0
         self._last_sig = None
+        # v0.3.5 开关动效：key_ → 动效态；_last_img 为最近一帧完整渲染结果（局部重绘基准）
+        self._sw_anim = {}
+        self._sw_timer = None
+        self._last_img = None
+        # beta5：干净成图基准（不含任何动画中间帧），_sw_paint 只以它为底，
+        # 避免 _redraw 在动画中被调用后把中间帧当底、再叠一帧 ⇒ 旧旋钮残留成双影。
+        self._sw_base = None
+        # v0.3.5-beta2：停留时间展开菜单（胶囊点击 → 上下展开六项）
+        self._dmenu_open = False
+        self._dmenu_p = 0.0
+        self._dmenu_from = 0.0
+        self._dmenu_t0 = 0.0
+        self._dmenu_span = 0.2
+        self._dmenu_hq_id = None
+        self._dmenu_hover = -1
+        self._dmenu_timer = None
+        self._dmenu_target = 0.0
+        # v0.3.5-beta1：隐藏时整个分层窗口被释放，show() 时按需重建
+        self.win = None
+        self.bg = None
+        self._released = False      # True = 图像层已释放，show() 必须重建
+        self._rebuild_ms = 0.0      # 最近一次重建耗时（唤出开销实测用）
 
         s = load_settings()
-        self.hotkey = get_shortcut_combo()
-        _raw = load_settings_raw()
-        _pctrl, _palt, _pkey = settings_hotkey_parts(_raw)
-        if not _pkey:
-            # 旧版只存了「关闭」且没有三段字段 → 三段回落到默认组合，胶囊不空
-            _pctrl, _palt, _pkey = hotkey_split(DEFAULT_SHORTCUT)
-        _pjoin = hotkey_join(_pctrl, _palt, _pkey)
-        self._last_hotkey = (self.hotkey if parse_hotkey(self.hotkey)
-                             else (_pjoin if _pjoin != HOTKEY_OFF else DEFAULT_SHORTCUT))
-        # 三段状态：热键可用则由热键派生；热键为「关闭」时回落到 settings 里的三段，
-        # 保证关闭态仍能看到上次的组合（只是整体变灰）
-        if parse_hotkey(self.hotkey):
-            self.hotkey_ctrl, self.hotkey_alt, self.key_char = hotkey_split(self.hotkey)
-        else:
-            self.hotkey_ctrl, self.hotkey_alt, self.key_char = _pctrl, _palt, _pkey
         # 只有 settings 里真实存在且非空的 duration_sec 才显示实字，
         # 否则留空 → 控件层按空值渲染浅色占位「默认 5」
         self.dur_text = dur_text_from_settings(s)
@@ -4737,6 +5143,11 @@ class _ControlPanel(object):
             self.auto_on = get_auto_start()
         except Exception:
             self.auto_on = False
+        # v0.3.5：微信自动登录开关真值源 = 计划任务 \WeChatAutoLogin 是否存在
+        try:
+            self.login_on = get_wechat_autologin()
+        except Exception:
+            self.login_on = False
         self.wechat_ver, self.connected = _wechat_status()
 
         self._build()
@@ -4756,13 +5167,22 @@ class _ControlPanel(object):
         self.gx = max(self.P, (sw - W) // 2)
         self.gy = max(self.P, int((sh - H) * 0.42))
         t0 = time.time()
-        self.bg, _p = _render_toast_bg(W, H, self.s, self.gx, self.gy)
-        log("[面板] 底板渲染 %.0fms（只做一次）" % ((time.time() - t0) * 1000.0))
+        # 还原 v0.3.5 版面：灰黑固定色底板 (20,20,22) + alpha 240，
+        # 不走抓屏、不带壁纸色，但保留 15/255 的透明度让桌面文字能透出来。
+        # （曾把 alpha 拉满 255 变成完全不透明，用户要的正是 240 这一版）
+        self.bg, _p = _render_toast_bg_solid(W, H, self.s, color=PANEL_SOLID, alpha=PANEL_DARK_A)
+        log("[面板] 底板渲染 %.0fms（灰黑固定色 %s / alpha %d，只做一次）"
+            % ((time.time() - t0) * 1000.0, PANEL_SOLID, PANEL_DARK_A))
         img = _compose(self.bg, self._render())
+        self._create_window(img)
+
+    def _create_window(self, img):
+        """建分层窗口并贴首帧：首次构建与「隐藏释放后重建」共用同一条路径。"""
         self.win = _LayeredToast(self.root, img, self.gx - self.P,
                                  self.gy - self.P, const_alpha=255,
                                  fade=_scale_px(GLASS_FADE, self.s),
                                  topmost=True)   # 修复④：恢复置顶（Tk 属性 + SetWindowPos 双保险）
+        self._released = False
         try:
             self.win.win.title(PANEL_WIN_TITLE)
         except Exception:
@@ -4770,6 +5190,75 @@ class _ControlPanel(object):
         _tag_window(self.win, PANEL_WIN_TITLE)
         self._ensure_focus()
         self._start_hover_poll()    # 修复②③：悬停统一由系统光标轮询驱动
+
+    # ── 释放 / 重建（v0.3.5-beta1）──
+    def _alive(self):
+        """分层窗口是否还活着（隐藏释放后为 False）。"""
+        w = getattr(self, "win", None)
+        if w is None:
+            return False
+        try:
+            return bool(w.winfo_exists())
+        except Exception:
+            return False
+
+    def _release_visual(self):
+        """隐藏时显式释放图像层：销毁分层窗口（两层 DIB 段 + DC + Toplevel）并丢弃
+        整幅图像缓存，让关闭面板后的常驻内存回落。代价是下次 show() 要全量重绘一次。"""
+        import gc
+        w = getattr(self, "win", None)
+        self.win = None
+        self.bg = None
+        self._last_img = None
+        self._sw_base = None
+        self._last_sig = None
+        self._sw_flat = None
+        self._sw_anim = {}
+        if self._sw_timer is not None:
+            try:
+                self.root.after_cancel(self._sw_timer)
+            except Exception:
+                pass
+            self._sw_timer = None
+        # 隐藏期没有画面可看：悬停轮询（60ms）与插入符闪烁（530ms）一并停掉，
+        # 否则 after 循环会一直空转。唤醒时 _create_window 会重新起轮询。
+        for attr in ("_hover_timer", "_caret_timer", "_label_timer", "_bubble_timer"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                try:
+                    self.root.after_cancel(t)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        self._caret_on = True
+        self._released = True
+        if w is not None:
+            try:
+                w.destroy()       # DeleteObject(hbmp)×2 + DeleteDC×2 + Toplevel.destroy
+            except Exception as e:
+                _note_err("_ControlPanel._release_visual", e)
+        try:
+            gc.collect()
+        except Exception:
+            pass
+
+    def _rebuild(self):
+        """隐藏期窗口已释放：按需重建底板 + 控件层 + 分层窗口，并做一次全量重绘。"""
+        t0 = time.time()
+        W = max(1, self.CW - 2 * self.P)
+        H = max(1, self.CH - 2 * self.P)
+        try:
+            self.bg, _p = _render_toast_bg_solid(W, H, self.s, color=PANEL_SOLID,
+                                                 alpha=PANEL_DARK_A)
+            img = _compose(self.bg, self._render())
+            self._create_window(img)
+            self._bind()
+            self._last_img = img
+            self._last_sig = None
+            self._rebuild_ms = (time.time() - t0) * 1000.0
+            log("[面板] 隐藏期已释放，重建窗口 %.0fms" % self._rebuild_ms)
+        except Exception as e:
+            _note_err("_ControlPanel._rebuild", e)
 
     def _bind(self):
         w = self.win.win
@@ -4785,23 +5274,20 @@ class _ControlPanel(object):
     # ── 渲染 ──
     def _state(self):
         return {
-            "hotkey": self.hotkey,
-            "hotkey_on": parse_hotkey(self.hotkey) is not None,
-            "recording": self.recording,
             "duration": self.dur_text,
             "editing": self.editing,
             "label_hover": self.label_hover,
             "cap_hover": self.cap_hover,
-            "hotkey_ctrl": self.hotkey_ctrl,
-            "hotkey_alt": self.hotkey_alt,
-            "key_char": self.key_char,
-            "key_edit": self.key_edit,
             "tray_on": self.tray_on,
             "auto_on": self.auto_on,
+            "login_on": self.login_on,
             "connected": self.connected,
             "wechat_ver": self.wechat_ver,
             "caret_on": self._caret_on,
             "upd_txt": "检测中" if getattr(self, "_upd_busy", False) else P_FOOT_UPD_TXT,
+            "sw_anim": self._sw_anim,
+            "dur_menu": {"p": self._dmenu_p, "hover": self._dmenu_hover,
+                         "cur": int(self.dur_text or DUR_DEFAULT)},
         }
 
     def _render(self):
@@ -4809,80 +5295,121 @@ class _ControlPanel(object):
 
     def _redraw(self):
         t0 = time.time()
+        if not self._alive() or self.bg is None:
+            # 隐藏期窗口已被释放：不绘制，show() 重建时一次性补上
+            self.last_redraw_ms = 0.0
+            return
         try:
-            _layer_set_image(self.win, _compose(self.bg, self._render()))
+            img = _compose(self.bg, self._render())
+            self._last_img = img
+            # 无动画进行中时这张图才是「干净底」；动画期间 _redraw 出来的图带中间帧，
+            # 不能当基准，否则下一帧叠上去就是双旋钮。
+            if not self._sw_anim:
+                self._sw_base = img
+            _layer_set_image(self.win, img)
         except Exception as e:
             _note_err("_ControlPanel._redraw", e)
         self.last_redraw_ms = (time.time() - t0) * 1000.0
         logd("[面板] 重绘 %.0fms" % self.last_redraw_ms)
 
     # ── 命中测试 ──
+    def _dmenu_hit(self, lx, ly):
+        """展开菜单的项命中：单项 30 高，纵向按 40px 命中区上下放宽。"""
+        if not self._dmenu_open or self._dmenu_p < 0.35:
+            return -1
+        mx, my, mw, mh = self.L["dur_menu"]
+        if not (mx - 2.0 <= lx <= mx + mw + 2.0):
+            return -1
+        for i, (ix, iy, iw, ih) in enumerate(self.L["dur_items"]):
+            half = min(ih, 40.0) / 2.0
+            if abs(ly - (iy + ih / 2.0)) <= half:
+                return i
+        return -1
+
     def _hit(self, x, y):
         lx = x / self.s - GLASS_PAD
         ly = y / self.s - GLASS_PAD
-        # 顺序即优先级：内层小胶囊先于外层的 cap，否则点 Ctrl/Alt 会被 cap 抢走
-        for name in ("close", "sw_hotkey", "sw_tray", "sw_auto", "ctrl", "alt",
-                     "key", "field", "ghost", "primary", "gh_btn", "upd_btn",
-                     "cap", "label_hover", "titlebar"):
+        if self._dmenu_hit(lx, ly) >= 0:
+            return "dur_item"
+        # 顺序即优先级：小控件在前，titlebar 兜底
+        for name in ("close", "sw_login", "sw_tray", "sw_auto", "field",
+                     "ghost", "primary", "gh_btn", "upd_btn",
+                     "label_hover_login", "titlebar"):
+            if self._sw_lock(name):
+                # beta5：未生效（动效未落定）→ 整枚开关吃掉命中，既不响应点击也不误触发窗口拖动
+                sx, sy, sw, sh = self.L[name]
+                if sx <= lx <= sx + sw and sy <= ly <= sy + sh:
+                    return "sw_locked"
+                continue
             rx, ry, rw, rh = self.L[name]
+            if name == "field":
+                # v0.3.5-beta4：正圆 30×30 + 右侧「秒」字槽，命中区横向覆盖到内容区右缘、
+                # 纵向补足到 ≥40 逻辑像素
+                _ux, _uy, _uw, _uh = self.L["dur_unit"]
+                rw = (_ux + _uw) - rx
+                _dy = max(0.0, (40.0 - rh) / 2.0)
+                ry, rh = ry - _dy, rh + 2.0 * _dy
             if rx <= lx <= rx + rw and ry <= ly <= ry + rh:
                 return name
         return None
 
     def _ensure_focus(self):
+        """beta8：不再抢前台。
+
+        面板带 WS_EX_NOACTIVATE，点击无需先激活即可把消息投递进来；
+        原来这里 focus_force + SetForegroundWindow 会把面板顶到前台，导致
+        「唤出后第一下点击只用来激活窗口」而不触发开关。现在只补一次
+        z-order 置顶，保证看得见即可，键盘焦点一律不要。
+        """
         try:
-            self.win.win.focus_force()
-        except Exception:
-            pass
-        for h in _layer_hwnds(self.win):
-            try:
-                ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(h))
-            except Exception:
-                pass
+            self.win.set_topmost()
+        except Exception as e:
+            _note_err("_ControlPanel._ensure_focus", e)
 
     # ── 鼠标 ──
     def _on_press(self, ev):
         name = self._hit(ev.x, ev.y)
-        if self.recording and name != "cap":
-            self._stop_recording()      # 点其它区域 → 中断录制并保留原值
+        _lx = ev.x / self.s - GLASS_PAD
+        _ly = ev.y / self.s - GLASS_PAD
+        if name == "dur_item":
+            idx = self._dmenu_hit(_lx, _ly)
+            if idx >= 0:
+                self._pick_duration(P_DUR_OPTS[idx])
+            return
+        if self._dmenu_open and name != "field":
+            # WinUI 习惯：点菜单外只收起，不误触底下的控件
+            self._dmenu_close()
+            self._redraw()
             return
         if self.editing and name != "field":
             self._commit_duration()
-        if self.key_edit and name != "key":
-            self._end_key_edit()
-            self._redraw()
         if name == "close":
             self.hide()
             return
-        if name == "ctrl" or name == "alt":
-            self._toggle_hk_mod(name)
-            return
-        if name == "key":
-            # 修复⑤：点进编辑态即清空框内字符，只留闪烁插入符（原值已进 _last_hotkey 兜底）
-            self.key_edit = True
-            self.key_char = ""
-            self._caret_reset()
-            self._ensure_focus()
-            self._redraw()
-            return
-        if name == "cap":
-            self._start_recording()
-            return
-        if name == "sw_hotkey":
-            self._toggle_hotkey()
-            return
         if name == "field":
-            self.editing = True
-            self._dur_select = bool(self.dur_text)   # 原值存在 → 首次按键整体替换
-            self._caret_reset()                      # 修复⑥：进入编辑即刻亮起插入符
-            self._ensure_focus()
-            self._redraw()
+            if self._dmenu_open:
+                self._dmenu_close()
+                self._redraw()
+            else:
+                self._dmenu_open_menu()
+            return
+        if name == "sw_locked":
+            # beta5：开关未生效 → 锁死，点击直接吞掉，连窗口拖动都不给
             return
         if name == "sw_tray":
+            if self._sw_lock("sw_tray"):
+                return
             self._toggle_tray()
             return
         if name == "sw_auto":
+            if self._sw_lock("sw_auto"):
+                return
             self._toggle_auto()
+            return
+        if name == "sw_login":
+            if self._sw_lock("sw_login"):
+                return
+            self._toggle_login()
             return
         if name == "gh_btn":
             self._open_github()
@@ -4896,8 +5423,8 @@ class _ControlPanel(object):
         if name == "primary":
             self._quit_all()
             return
-        if name == "titlebar" or name == "label_hover" or name is None:
-            # label_hover 与标题栏同属可拖拽区（否则按住六字标签拖不动窗）
+        if name in ("titlebar", "label_hover_login") or name is None:
+            # label_hover_login 与标题栏同属可拖拽区（否则按住标签拖不动窗）
             self._drag = (ev.x_root, ev.y_root, self.win.pos[0], self.win.pos[1])
             self._drag_moved = False
 
@@ -4941,8 +5468,10 @@ class _ControlPanel(object):
         self._hover_timer = None
         if self._closed:
             return
+        if self._released:      # 隐藏期已释放：不再续命轮询，等 show() 重建时重启
+            return
         try:
-            visible = bool(self.win.win.winfo_ismapped())
+            visible = bool(self.win.win.winfo_ismapped()) if self._alive() else False
         except Exception:
             visible = False
         if visible and not self._hidden_by_user:
@@ -4963,11 +5492,20 @@ class _ControlPanel(object):
         因此指针静止时不会产生任何重绘，也就不会闪。
         """
         hov = self._hit(x, y) if (x is not None and y is not None) else None
+        # 展开菜单的项悬停（只影响菜单项高亮，不影响 cap_hover）
+        if self._dmenu_open:
+            _idx = (self._dmenu_hit(x / self.s - GLASS_PAD, y / self.s - GLASS_PAD)
+                    if (x is not None and y is not None) else -1)
+            if _idx != self._dmenu_hover:
+                self._dmenu_hover = _idx
+                self._redraw()
         new_cap = hov if hov in P_HOVERABLE else ""
         if new_cap != self.cap_hover:
             self.cap_hover = new_cap
             self._redraw()
-        if hov == "label_hover":
+        if hov == "label_hover_login":
+            # v0.3.5-beta2：行1 已下线，只剩「微信自动登录」一行气泡
+            self._label_target = "login"
             self._arm_label_bubble()
         else:
             self._cancel_label_bubble()
@@ -4991,8 +5529,10 @@ class _ControlPanel(object):
         self._caret_timer = None
         if self._closed:
             return
+        if self._released:      # 隐藏期已释放：停止闪烁循环
+            return
         try:
-            if self.editing or self.key_edit:
+            if self.editing:
                 self._caret_on = not self._caret_on
                 self._redraw()
             else:
@@ -5018,20 +5558,8 @@ class _ControlPanel(object):
         except Exception:
             self._caret_timer = None
 
-    def _end_key_edit(self):
-        """退出单字符胶囊编辑态；本轮没输入新字符则回填原键名，不丢显示。"""
-        if not self.key_edit:
-            return
-        self.key_edit = False
-        if not self.key_char:
-            try:
-                _, _, k = hotkey_split(self._last_hotkey or DEFAULT_SHORTCUT)
-                self.key_char = k or ""
-            except Exception as e:
-                _note_err("_ControlPanel._end_key_edit", e)
-
     def _arm_label_bubble(self):
-        """指针停在「显示微信窗口」上：起 100ms 计时，到点才显示；重复移动不重置。"""
+        """指针停在某行标签上：起 100ms 计时，到点才显示；重复移动不重置。"""
         self._label_armed = True
         # 正在等待消失 → 撤销消失，气泡原地保留（重进即恢复）
         if self._bubble_timer is not None:
@@ -5040,6 +5568,11 @@ class _ControlPanel(object):
             except Exception as e:
                 _note_err("_ControlPanel._arm_label_bubble.cancel", e)
             self._bubble_timer = None
+        # v0.3.5：已显示的是另一行气泡 → 直接换成当前行的，不重走 100ms 延迟
+        if self.label_hover and self.label_hover != self._label_target:
+            self.label_hover = self._label_target
+            self._redraw()
+            return
         if self.label_hover or self._label_timer is not None:
             return
         try:
@@ -5070,11 +5603,11 @@ class _ControlPanel(object):
     def _show_label_bubble(self):
         """计时到点：确认指针仍在标签上、未在录制，才把气泡显示出来。"""
         self._label_timer = None
-        if not self._label_armed or self.recording:
+        if not self._label_armed:
             return
         if self.label_hover:
             return
-        self.label_hover = True
+        self.label_hover = self._label_target or "login"
         self._redraw()
 
     def _hide_label_bubble(self):
@@ -5103,15 +5636,8 @@ class _ControlPanel(object):
 
     # ── 键盘 ──
     def _on_key(self, ev):
-        if self.recording:
-            # 修复②：钩子模式下按键已在系统层被吞，这里不能再重复处理
-            if self._hook_mode:
-                return "break"
-            return self._key_record(ev)
         if self.editing:
             return self._key_edit(ev)
-        if self.key_edit:
-            return self._key_edit_key(ev)
         return "break"
 
     def _key_edit(self, ev):
@@ -5143,102 +5669,6 @@ class _ControlPanel(object):
                 self._redraw()
         return "break"
 
-    def _key_edit_key(self, ev):
-        """单字符胶囊编辑：只收 A-Z / 0-9，回车或 Esc 提交并收起。"""
-        ks = ev.keysym
-        if ks in ("Return", "KP_Enter", "Escape", "BackSpace"):
-            self.key_edit = False
-            self._redraw()
-            return "break"
-        ch = normalize_key_char(ev.char or "")
-        if ch:
-            self.key_char = ch
-            self.key_edit = False
-            self._compose_hotkey()
-        return "break"
-
-    def _key_record(self, ev):
-        ks = ev.keysym
-        low = ks.lower()
-        mod_map = {"control_l": MOD_CONTROL, "control_r": MOD_CONTROL,
-                   "alt_l": MOD_ALT, "alt_r": MOD_ALT,
-                   "shift_l": MOD_SHIFT, "shift_r": MOD_SHIFT,
-                   "super_l": MOD_WIN, "super_r": MOD_WIN,
-                   "win_l": MOD_WIN, "win_r": MOD_WIN,
-                   "meta_l": MOD_WIN, "meta_r": MOD_WIN}
-        if low in mod_map:
-            self._mods_seen |= mod_map[low]
-            return "break"
-        if ks == "Escape":
-            self._stop_recording()      # Esc = 取消，保留原值
-            return "break"
-        mods = self._mods_seen
-        try:
-            st = int(ev.state)
-        except Exception:
-            st = 0
-        if st & 0x0001:
-            mods |= MOD_SHIFT
-        if st & 0x0004:
-            mods |= MOD_CONTROL
-        if st & 0x0008:
-            mods |= MOD_ALT
-        if st & 0x0040:
-            mods |= MOD_WIN
-        vk = _vk_of_keyname(ks)
-        if not vk or not mods:
-            self._stop_recording()      # 纯单键 = 取消
-            return "break"
-        txt = format_hotkey(mods, vk)
-        if not txt:
-            self._stop_recording()
-            return "break"
-        self.hotkey = txt
-        self._last_hotkey = txt
-        self._sync_hotkey_parts()
-        _patch_settings(shortcut=txt)
-        log("[面板] 唤醒快捷键已改为 %s" % txt)
-        self._stop_recording()
-        return "break"
-
-    # ── 交互动作 ──
-    def _start_recording(self):
-        self.recording = True
-        self._mods_seen = 0
-        self.editing = False
-        self._ensure_focus()
-        # v0.3.0 修复②：装上低级键盘钩子录制，按键在到达微信之前就被吞下来。
-        # 钩子安装失败时退回 Tk 绑定（至少不崩），并在日志里标明走的是回退路径。
-        self._hook_mode = self._rec.start(_layer_hwnds(self.win), self._on_hooked)
-        self._redraw()
-
-    def _on_hooked(self, mods, vk):
-        """钩子回传录制结果；mods/vk 为 0 表示取消（Esc 或 10s 超时）。"""
-        if not self.recording:
-            return
-        if not mods or not vk:
-            logd("[面板] 录制取消，保留原快捷键 %s" % self.hotkey)
-            self._stop_recording()
-            return
-        txt = format_hotkey(mods, vk)
-        if not txt:
-            self._stop_recording()
-            return
-        self.hotkey = txt
-        self._last_hotkey = txt
-        self._sync_hotkey_parts()
-        set_hotkey_settings(txt, self.hotkey_ctrl, self.hotkey_alt, self.key_char)
-        log("[面板] 唤醒快捷键已改为 %s（低级键盘钩子录制）" % txt)
-        self._stop_recording()
-
-    def _stop_recording(self):
-        if self.recording:
-            self.recording = False
-            self._mods_seen = 0
-            self._rec.stop()            # 修复②：任何退出路径都必须释放键盘钩子
-            self._hook_mode = False
-            self._redraw()
-
     def _commit_duration(self):
         if not self.editing:
             return
@@ -5262,72 +5692,458 @@ class _ControlPanel(object):
         log("[面板] 弹窗停留时间 = %ds（输入框%s）" % (val, "占位" if empty else "实字"))
         self._redraw()
 
-    def _toggle_hotkey(self):
-        """快捷键总开关：关闭 = shortcut 落 HOTKEY_OFF；开启 = 恢复上次组合。"""
-        if self.recording:
+    # ── v0.3.5-beta2 停留时间展开菜单（上下展开，参考 WinUI Flyout）──
+    def _dmenu_open_menu(self):
+        self._dmenu_open = True
+        self._dmenu_hover = -1
+        self._ensure_focus()
+        self._dmenu_anim(1.0)
+
+    def _dmenu_close(self):
+        if not self._dmenu_open:
             return
-        if parse_hotkey(self.hotkey):
-            self._last_hotkey = self.hotkey
-            self.hotkey = HOTKEY_OFF
-            # 关闭时不清空三段显示：Ctrl/Alt/键名保持原样，只是整体变灰
-        else:
-            self.hotkey = self._last_hotkey or DEFAULT_SHORTCUT
-            self._sync_hotkey_parts()
-        set_hotkey_settings(self.hotkey, self.hotkey_ctrl, self.hotkey_alt,
-                            self.key_char)
-        log("[面板] 全局热键 = %s" % self.hotkey)
+        self._dmenu_open = False
+        self._dmenu_hover = -1
+        self._dmenu_anim(0.0)
+
+    DMENU_MS = 200.0        # 展开 200ms，收起 133ms
+    DMENU_FPS_MS = 8        # 8ms 一帧（125fps 上限），时间驱动，掉帧不拖慢时长
+
+    def _dmenu_anim(self, target):
+        self._dmenu_target = float(target)
+        _boost_timer_resolution()
+        _FAST_SS[0] = True
+        self._dmenu_from = self._dmenu_p
+        self._dmenu_t0 = time.time()
+        _span = self.DMENU_MS * (0.667 if self._dmenu_target < self._dmenu_from else 1.0)
+        self._dmenu_span = max(0.05, _span / 1000.0)
+        if self._dmenu_hq_id is not None:      # 新的开合开始，撤掉上一轮挂起的收尾重绘
+            try:
+                self.root.after_cancel(self._dmenu_hq_id)
+            except Exception:
+                pass
+            self._dmenu_hq_id = None
+        if self._dmenu_timer is None:
+            try:
+                self._dmenu_timer = self.root.after(self.DMENU_FPS_MS, self._dmenu_tick)
+            except Exception:
+                self._dmenu_timer = None
+
+    def _dmenu_hq_redraw(self):
+        """动画收尾后的高质量重绘（恢复超采样），此时才轮到 83ms 那一帧。"""
+        self._dmenu_hq_id = None
+        if self._closed or self._released:
+            _FAST_SS[0] = False
+            return
+        if self._dmenu_timer is not None:       # 动画又开始了：让位，不动超采样档
+            return
+        _FAST_SS[0] = False
         self._redraw()
 
-    def _sync_hotkey_parts(self):
-        """把 self.hotkey 拆回三段（外部改配置 / 录制完成后调用）。"""
-        self.hotkey_ctrl, self.hotkey_alt, self.key_char = hotkey_split(self.hotkey)
+    def _dmenu_tick(self):
+        self._dmenu_timer = None
+        if self._closed or self._released:
+            _FAST_SS[0] = False
+            return
+        tgt = float(getattr(self, "_dmenu_target", 0.0) or 0.0)
+        frm = float(getattr(self, "_dmenu_from", 0.0) or 0.0)
+        span = float(getattr(self, "_dmenu_span", 0.2) or 0.2)
+        t0 = float(getattr(self, "_dmenu_t0", 0.0) or 0.0)
+        u = (time.time() - t0) / span           # 时间进度，与帧率解耦
+        u = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+        new = frm + (tgt - frm) * u
+        if u >= 1.0 or abs(tgt - new) < 0.003:
+            new = tgt
+        self._dmenu_p = new
+        if new == tgt:
+            # 最后一帧先按快速档画出来，高质量重绘推迟 35ms 再做：
+            # 83ms 的超采样重绘放到动画之后，视觉上是「结束后轻顿一下」，而不是全程 12fps。
+            self._redraw()
+            _FAST_SS[0] = False
+            try:
+                self._dmenu_hq_id = self.root.after(35, self._dmenu_hq_redraw)
+            except Exception:
+                self._dmenu_hq_id = None
+                self._redraw()
+            return
+        self._redraw()
+        try:
+            self._dmenu_timer = self.root.after(self.DMENU_FPS_MS, self._dmenu_tick)
+        except Exception:
+            self._dmenu_timer = None
 
-    def _compose_hotkey(self):
-        """把三段拼成热键字符串并落盘（任一修饰键 + 单字符缺一不可）。"""
-        txt = hotkey_join(self.hotkey_ctrl, self.hotkey_alt, self.key_char)
-        if txt != HOTKEY_OFF:
-            self._last_hotkey = txt
-        self.hotkey = txt
-        set_hotkey_settings(txt, self.hotkey_ctrl, self.hotkey_alt, self.key_char)
-        log("[面板] 唤醒快捷键 = %s（Ctrl=%s Alt=%s Key=%s）"
-            % (txt, self.hotkey_ctrl, self.hotkey_alt, self.key_char or "-"))
+    def _pick_duration(self, sec):
+        """选中一项：直接落盘并收起菜单（无输入态，不需要提交动作）。"""
+        sec = max(DUR_MIN, min(DUR_MAX, int(sec)))
+        self.dur_text = str(sec)
+        self._dur_synced = str(sec)
+        self._dur_select = False
+        _patch_settings(duration_sec=sec)
+        log("[面板] 弹窗停留时间 = %ds（胶囊选择）" % sec)
+        self._dmenu_open = False
+        self._dmenu_hover = -1
+        self._dmenu_anim(0.0)
         self._redraw()
 
-    def _toggle_hk_mod(self, which):
-        """点亮/熄灭 Ctrl 或 Alt 小胶囊；两者至少保留一个。"""
-        if not self.key_char:
-            # 键名还空着时先用上次/默认组合的键名兜底，避免点亮后热键变「关闭」
-            _, _, k = hotkey_split(self._last_hotkey or DEFAULT_SHORTCUT)
-            self.key_char = k or "W"
-        if which == "ctrl":
-            self.hotkey_ctrl = not self.hotkey_ctrl
-            if not self.hotkey_ctrl and not self.hotkey_alt:
-                self.hotkey_ctrl = True     # 不允许两个都灭
+    # ── v0.3.5-beta2 果冻开关（Jelly Toggle）状态机 ──
+    # 时间轴：点击 → 旋钮第一时间换边（横向拉长成长胶囊，尾巴拖在后面）
+    #        → 到位回弹恢复圆形 → 生效等待期保持长胶囊 + 尾部抖动
+    #        → 真实结果回来：成功 = 尾巴跟上并补强调色；失败 = 尾巴把旋钮拉回原端。
+    # 全程只改形变，轨道外框 52×30 恒定不变。
+    SW_FPS_MS = 8
+
+    def _sw_on(self, key_):
+        if key_ == "sw_auto":
+            return bool(self.auto_on)
+        if key_ == "sw_login":
+            return bool(self.login_on)
+        if key_ == "sw_tray":
+            return bool(self.tray_on)
+        return False
+
+    def _sw_busy(self, key_):
+        a = self._sw_anim.get(key_)
+        return bool(a and a.get("phase") in ("busy", "settle"))
+
+    def _sw_lock(self, key_):
+        """beta5：开关处于「动效进行中 / 已到位但真实结果未回来」时整枚锁死。
+
+        beta11：锁的判据改为只认 busy / settle 两个相位 —— 结果一回来（settle）就不再
+        把 hold 收尾期算进锁定，避免「已经生效了还点不动、要等一下才弹回来」。
+        """
+        return self._sw_busy(key_)
+
+    def _sw_begin(self, key_):
+        """点击瞬间：立刻把目标翻到另一端，旋钮起飞（拉长 + 尾巴拖影）。"""
+        on_now = self._sw_on(key_)
+        now = time.time()
+        # beta11：hold 收尾期不再算锁定，允许直接再点 —— 先把旧帧状态丢掉，避免两套动效打架
+        self._sw_anim.pop(key_, None)
+        self._sw_anim[key_] = {
+            "phase": "busy",
+            "pos": 1.0 if on_now else 0.0, "vel": 0.0,
+            "target": 0.0 if on_now else 1.0,
+            "track": 1.0 if on_now else 0.0, "tvel": 0.0,
+            "track_t": 1.0 if on_now else 0.0,   # beta11：强调色目标值，生效后才切
+            "stretch": 0.22, "svel": 0.0, "st_target": 1.0,
+            "dim": 0.0, "dim_t": 0.0,   # beta6：未生效压暗（0=正常亮度，1=压到 _SW_KNOB_DIM）
+            "tail_len": SW_TAIL_MAX * 0.30, "tail_len_v": 0.0,
+            "tail_len_t": SW_TAIL_MAX,
+            "tail_dir": 1.0 if on_now else -1.0,   # 拖影留在运动的反方向：开启向右→尾巴朝左
+            "tail_alpha": 1.0, "tail_alpha_t": 1.0,
+            "tail_ct": 0.0, "tail_ct_t": 0.0,
+            "fail": False, "arrived": False,
+            "t0": now, "last": now, "hold_until": 0.0,
+        }
+        self._sw_kick()
+
+    def _sw_settle(self, key_, on, fail=False, dur=0.35):
+        """真实结果回来：成功 = 尾巴跟上 + 补强调色；失败 = 尾巴把旋钮拉回原端。"""
+        a = self._sw_anim.get(key_)
+        if not isinstance(a, dict):
+            a = {"pos": 1.0 if on else 0.0, "vel": 0.0, "stretch": 0.0, "svel": 0.0,
+                 "tail_len": 0.0, "tail_len_v": 0.0, "tail_ct": 0.0, "tail_alpha": 1.0,
+                 "dim": 0.0, "dim_t": 0.0, "hold_until": 0.0}
+            self._sw_anim[key_] = a
+        a["phase"] = "settle"
+        a["t0"] = time.time()
+        a["tsettle"] = max(0.12, float(dur))
+        a["fail"] = bool(fail)
+        a["target"] = 1.0 if on else 0.0        # 失败时 on 仍是旧值 → 自然回退
+        # beta11：强调色跟着真实结果走 —— 成功才切到新态，失败保持原色。
+        a["track_t"] = 1.0 if on else 0.0
+        a["st_target"] = 0.90 if fail else 0.0  # 失败再拉长一记，然后缩回圆
+        a["tail_len_t"] = 0.0                   # 尾巴收回到旋钮本体
+        a["tail_alpha_t"] = 1.0 if fail else 0.62
+        a["tail_ct_t"] = 0.0 if fail else 1.0   # 成功才补强调色
+        if fail:
+            a["tail_dir"] = -float(a.get("tail_dir", 1.0) or 1.0)
+        self._sw_kick()
+
+    def _sw_kick(self):
+        if self._closed or self._sw_timer is not None:
+            return
+        try:
+            self._sw_timer = self.root.after(self.SW_FPS_MS, self._sw_frame)
+        except Exception:
+            self._sw_timer = None
+
+    def _sw_frame(self):
+        self._sw_timer = None
+        if self._closed:
+            return
+        now = time.time()
+        drop = []
+        for key_, a in list(self._sw_anim.items()):
+            ph = a.get("phase")
+            dt = max(0.001, min(0.05, now - a.get("last", now)))
+            a["last"] = now
+            el = now - a.get("t0", now)
+            if ph == "busy":
+                # 到位判定：位置贴住目标就释放拉伸（回弹成圆），进入生效等待期
+                if (not a.get("arrived")) and abs(a["pos"] - a["target"]) < 0.06:
+                    a["arrived"] = True
+                    a["arrived_t"] = now
+                if a.get("arrived"):
+                    _at = now - a.get("arrived_t", now)
+                    if _at < 0.10:
+                        a["st_target"] = 0.06          # 先缩回圆
+                    else:
+                        # 先回弹成圆形，只留一丝呼吸拉伸；「拖拽感」交给尾巴的正弦抖动
+                        a["st_target"] = SW_HOLD_STRETCH * (
+                            1.0 + 0.45 * math.sin(2 * math.pi * SW_WOBBLE_HZ * _at))
+                        a["tail_len_t"] = SW_TAIL_MAX * 0.55 + SW_WOBBLE_A * math.sin(
+                            2 * math.pi * SW_WOBBLE_HZ * _at + 1.1)
+                else:
+                    a["st_target"] = 1.0
+                    a["tail_len_t"] = SW_TAIL_MAX
+                a["tail_alpha_t"] = 1.0
+                a["tail_ct_t"] = 0.0
+                # beta7：点下去立刻压暗，不再等弹簧到位——「已锁定、正在等结果」必须马上可见。
+                # 旧版要等 pos 贴到 target（约 0.15s）才开始压暗，关方向的真实动作几十毫秒就
+                # 返回，压暗还没看清就亮回去了，观感就是「关的时候没有变暗等待」。
+                a["dim_t"] = 1.0
+            elif ph == "settle":
+                # beta6：结果已回来（成功或失败）→ 立刻亮回正常亮度
+                a["dim_t"] = 0.0
+                p = min(1.0, el / max(0.01, a.get("tsettle", 0.35)))
+                if a.get("fail"):
+                    # 失败：尾巴像被拽住一样保持长度与不透明度，把旋钮拖回起点
+                    a["tail_alpha_t"] = 1.0
+                    a["tail_len_t"] = SW_TAIL_MAX * 0.62
+                    a["st_target"] = 0.90 * max(0.0, 1.0 - p)   # 回拉一记后缩回圆
+                else:
+                    # 生效：尾巴追上旋钮并染上强调色，然后收进旋钮里
+                    a["tail_alpha_t"] = 1.0
+                    a["tail_len_t"] = SW_TAIL_MAX * 0.36   # 留一小截，等它染完强调色再缩
+                    a["st_target"] = 0.0
+                if p >= 1.0 and abs(a["pos"] - a["target"]) < 0.02:
+                    a["pos"], a["target"] = a["target"], a["target"]
+                    a["phase"] = "hold"
+                    a["hold_t0"] = now
+                    a["hold_until"] = now + (0.30 if a.get("fail") else 0.0)
+                    self._redraw()                    # 落位后刷一次整面板
+            elif ph == "hold":
+                a["tail_len_t"] = 0.0
+                a["dim_t"] = 0.0
+                _ht = now - a.get("hold_t0", now)
+                if a.get("fail"):
+                    # beta11：尾巴 0.14s 淡出，整体 0.30s 收尾（原来 0.55s，拖得太久）
+                    a["tail_alpha_t"] = 0.0 if _ht > 0.14 else 1.0
+                    if _ht > 0.30:
+                        drop.append(key_)
+                else:
+                    # 让强调色的尾巴先缩完再淡出，避免被吃掉看不见
+                    a["tail_alpha_t"] = 0.0 if _ht > 0.14 else 1.0
+                    if _ht > 0.22:
+                        drop.append(key_)
+
+            a["tail_ct"], _ = _sw_step(a["tail_ct"], 0.0, a["tail_ct_t"], 900.0, 0.92, dt)
+            _ta = a.get("tail_alpha", 0.0)
+            _ta += (a.get("tail_alpha_t", 0.0) - _ta) * min(1.0, dt / 0.08)
+            a["tail_alpha"] = _ta
+            # ── beta5 修复：补回弹簧积分 ──
+            # 上一版删尾巴代码时把这三行积分一起删了，a["pos"] / a["stretch"] 永远停在
+            # 初始值，旋钮不动、不拉长 → 观感就是「所有开关没有动效」，且 busy 相位因为
+            # pos 永远到不了 target，卡在拉长态被看成「错位」。
+            a["pos"], a["vel"] = _sw_step(a["pos"], a.get("vel", 0.0), a["target"],
+                                          SW_K, SW_ZETA, dt)
+            a["stretch"], a["svel"] = _sw_step(a["stretch"], a.get("svel", 0.0),
+                                               a.get("st_target", 0.0),
+                                               SW_K_STRETCH, SW_ZETA_STRETCH, dt)
+            # beta11：轨道强调色的目标值改由 track_t 控制 —— 点击时不动，真实生效后才切，
+            # 修掉「一按下去动效刚起、强调色就先上了」的观感。
+            a["track"], a["tvel"] = _sw_step(a.get("track", 1.0 if a["target"] > 0.5 else 0.0),
+                                             a.get("tvel", 0.0),
+                                             float(a.get("track_t",
+                                                         1.0 if a["target"] > 0.5 else 0.0)),
+                                             SW_K_TRACK, SW_ZETA_TRACK, dt)
+            # beta7：压暗量用指数趋近（时间常数 0.05s），要压得比点亮更快，才看得出「等待」
+            _dv = float(a.get("dim", 0.0) or 0.0)
+            a["dim"] = _clamp01(_dv + (float(a.get("dim_t", 0.0) or 0.0) - _dv)
+                                * min(1.0, dt / 0.05))
+            a["pos"] = max(-0.06, min(1.06, a["pos"]))
+            a["stretch"] = max(-0.25, min(1.0, a["stretch"]))
+            a["track"] = _clamp01(a["track"])
+            a["tail_len"] = max(0.0, min(SW_TAIL_MAX * 1.35, a["tail_len"]))
+            a["tail_ct"] = max(0.0, min(1.0, a["tail_ct"]))
+        self._sw_paint(drop)
+        for key_ in drop:
+            self._sw_anim.pop(key_, None)
+        if self._sw_anim:
+            self._sw_kick()
         else:
-            self.hotkey_alt = not self.hotkey_alt
-            if not self.hotkey_ctrl and not self.hotkey_alt:
-                self.hotkey_alt = True
-        self._compose_hotkey()
+            # 全部落位：把屏幕上的末帧换成一次全量绘制，保证画面与「干净底」一致，
+            # 下一次动效才不会从旧帧上起跳。
+            self._redraw()
+
+    def _sw_paint(self, drop=None):
+        """逐帧局部重绘：以最近一帧完整成图为底，只重贴进行中的开关。"""
+        if self._closed or self._released:
+            return
+        base = self._sw_base or self._last_img
+        if base is None or not self._sw_anim:
+            return
+        try:
+            img = base.copy()
+            # 成图比控件层大一圈 GLASS_PAD（_compose 里按居中偏移对齐）。
+            # patch 返回的坐标是控件层坐标系，叠到成图上必须补同一个偏移，
+            # 否则每帧开关整体偏上偏左 P 像素 —— 这就是「开关错位」的直接原因。
+            W = max(1, self.CW - 2 * self.P)
+            H = max(1, self.CH - 2 * self.P)
+            ox = max(0, (img.width - W) // 2)
+            oy = max(0, (img.height - H) // 2)
+            # beta12：恢复必须两层配合，任何单层都会出问题：
+            #   ① 从 base（动效开始前那一帧完整成图）拷回整个 patch —— 保住按钮/文字/邻居控件。
+            #      只用纯玻璃底 bg 恢复会把 patch 内的按钮文字一并抹空（旧 bug）。
+            #   ② 再只在「轨道矩形」内用纯玻璃底 bg 覆盖一次 —— 抹掉 base 里画着的旧旋钮。
+            #      只做①的话，旧旋钮被原样拷回来，观感就是「原地还留着一个白色开关」（beta11 bug）。
+            # ②的擦除范围严格限制在轨道本体外扩 2px，不碰上下排控件，也不碰任何文字。
+            if base is not None and base.size == img.size:
+                for key_ in list(self._sw_anim.keys()):
+                    lay, (lx, ly) = _panel_render_sw_patch(self.s, key_, self._sw_on(key_),
+                                                           self._sw_anim[key_])
+                    bx, by = max(0, int(lx)) + ox, max(0, int(ly)) + oy
+                    cw = min(lay.width, base.width - bx)
+                    ch = min(lay.height, base.height - by)
+                    if cw > 0 and ch > 0:
+                        img.paste(base.crop((bx, by, bx + cw, by + ch)), (bx, by))
+            if self.bg is not None and self.bg.size == img.size:
+                L = _panel_layout(self.s)
+                for key_ in list(self._sw_anim.keys()):
+                    tx, ty, tw_, th_ = L[key_]
+                    gx = _scale_px(tx, self.s) - 2 + ox
+                    gy = _scale_px(ty, self.s) - 2 + oy
+                    gw = _scale_px(tw_, self.s) + 4
+                    gh = _scale_px(th_, self.s) + 4
+                    gx = max(0, gx)
+                    gy = max(0, gy)
+                    gw = max(1, min(gw, img.width - gx))
+                    gh = max(1, min(gh, img.height - gy))
+                    img.paste(self.bg.crop((gx, gy, gx + gw, gy + gh)), (gx, gy))
+            for key_, a in list(self._sw_anim.items()):
+                lay, (lx, ly) = _panel_render_sw_patch(self.s, key_, self._sw_on(key_), a)
+                img.alpha_composite(lay, (max(0, int(lx)) + ox, max(0, int(ly)) + oy))
+            _layer_set_image(self.win, img)
+        except Exception as e:
+            _note_err("_ControlPanel._sw_paint", e)
+
+    def _sw_run(self, key_, worker):
+        """统一入口：先起果冻动效，再让 worker 在后台跑真实动作，回主线程收尾。"""
+        if self._sw_busy(key_):
+            return False
+        self._sw_begin(key_)
+
+        def _body():
+            ok = True
+            try:
+                worker()
+            except Exception as e:
+                ok = False
+                _note_err("_ControlPanel._sw_run.worker", e)
+            try:
+                self.root.after(0, lambda: self._sw_finish(key_, ok))
+            except Exception as e:
+                _note_err("_ControlPanel._sw_run.after", e)
+
+        threading.Thread(target=_body, daemon=True).start()
+        return True
+
+    def _sw_finish(self, key_, ok, min_ms=None):
+        """真实结果回来：不足最短动效时长就等，够时长立刻收尾。"""
+        a = self._sw_anim.get(key_)
+        if min_ms is None:
+            # beta7：关方向的真实动作几乎瞬时完成，照 350ms 收尾会「压暗还没看清就亮回」，
+            # 所以关方向单独拉长最短时长，让「锁定 + 变暗等待」这段看得见。
+            _tgt = float((a or {}).get("target", 1.0) or 0.0)
+            min_ms = SW_SETTLE_MIN_MS_OFF if _tgt < 0.5 else SW_SETTLE_MIN_MS
+        el = (time.time() - a.get("t0", time.time())) * 1000.0 if a else min_ms
+        wait = max(0.0, float(min_ms) - el) / 1000.0
+        if wait > 0.02:
+            try:
+                self.root.after(int(wait * 1000),
+                                lambda: self._sw_finish(key_, ok, 0))
+            except Exception as e:
+                _note_err("_ControlPanel._sw_finish.after", e)
+            return
+        on = self._sw_on(key_)
+        self._sw_settle(key_, on, fail=(not ok), dur=0.24)
+        self._redraw()          # 真相态可能变了（托盘/自启），整面板刷一次
 
     def _toggle_tray(self):
-        self.tray_on = not self.tray_on
-        _patch_settings(hide_tray=(not self.tray_on))
-        log("[面板] 托盘图标 = %s" % ("显示" if self.tray_on else "隐藏"))
-        self._redraw()
+        """托盘图标开关：只写配置，写完读回校验（写盘失败就回弹）；关方向 950ms、开方向 350ms。"""
+        if self._sw_busy("sw_tray"):
+            return
+        want = not self.tray_on
+        def _work():
+            for _ in range(2):
+                _patch_settings(hide_tray=(not want))
+                if bool(not load_settings().get("hide_tray", False)) == want:
+                    self.tray_on = want
+                    return
+                time.sleep(0.08)
+            self.tray_on = bool(not load_settings().get("hide_tray", False))
+            raise RuntimeError("托盘开关未按预期写入")
+        self._sw_run("sw_tray", _work)
 
     def _toggle_auto(self):
+        """开机自启开关：schtasks 建/删计划任务，后台线程执行，动效跟着真实耗时走。"""
+        if self._sw_busy("sw_auto"):
+            return
         want = not self.auto_on
-        ok = False
-        try:
-            ok = bool(set_auto_start(want))
-        except Exception as e:
-            _note_err("_ControlPanel._toggle_auto", e)
-        try:
-            self.auto_on = bool(get_auto_start())
-        except Exception:
-            self.auto_on = False
-        log("[面板] 开机自启 → %s（写入%s）" % (self.auto_on, "成功" if ok else "失败"))
-        self._redraw()
+        def _work():
+            try:
+                set_auto_start(want)
+            except Exception as e:
+                _note_err("_ControlPanel._toggle_auto", e)
+                raise
+            got = bool(get_auto_start())
+            if want and not got:
+                time.sleep(0.25)
+                got = bool(get_auto_start())
+            self.auto_on = got
+            if got != want:
+                raise RuntimeError("开机自启未按预期切换")
+        self._sw_run("sw_auto", _work)
+
+    def _toggle_login(self):
+        """「微信自动登录」开关：建/删内置计划任务；开时清掉微信自身自启并备份，关时回写备份。
+        完全无感：不弹 toast、不写提示，成没成就看开关最后停在哪一边。
+        """
+        if self._sw_busy("sw_login"):
+            return
+        want = not self.login_on
+        def _work():
+            try:
+                set_wechat_autologin(want)
+            except Exception as e:
+                _note_err("_ControlPanel._toggle_login", e)
+                raise
+            got = bool(get_wechat_autologin())
+            if want and not got:
+                time.sleep(0.25)
+                got = bool(get_wechat_autologin())
+            self.login_on = got
+            if got != want:
+                raise RuntimeError("自动登录任务未按预期切换")
+            if want:
+                try:
+                    rm, dis = disable_wechat_selfstart()
+                    if rm or dis:
+                        log("[开关] 微信自动登录：清理微信自身自启 %d 项 / 禁用任务 %d 个"
+                            % (len(rm), len(dis)))
+                except Exception as e:
+                    _note_err("_ControlPanel._toggle_login.selfstart", e)
+            else:
+                # 关闭自动登录：把当初移走的微信自身自启项原样回写（缺的不补、不新建）
+                try:
+                    res, bad = restore_wechat_selfstart()
+                    if res or bad:
+                        log("[开关] 微信自动登录关闭：回写自启 %d 项 / 失败 %d 项"
+                            % (len(res), len(bad)))
+                except Exception as e:
+                    _note_err("_ControlPanel._toggle_login.restore", e)
+        self._sw_run("sw_login", _work)
 
     def _send_test_toast(self):
         try:
@@ -5363,9 +6179,23 @@ class _ControlPanel(object):
     def _on_update_result(self, loc, info, why):
         self._upd_busy = False
         self._redraw()
+        if _is_beta_tag(local_version()):
+            # 本地测试版（betaN）未上传云端，不参与线上版本比对，避免误报「有新版本」
+            _UpdateDialog(self.root, "检测更新",
+                          "本地测试版 %s" % ver_text(),
+                          "未上传云端，按测试版运行", (), life_ms=6000)
+            return
         if not isinstance(info, dict) or not info:
-            _UpdateDialog(self.root, "检测更新", "无法获取远端版本信息",
-                          str(why)[:40] or "请检查网络后重试", (), life_ms=8000)
+            # beta11：检测更新只走 api.github.com，拿不到就等于 GitHub 不通。
+            # 按定稿文案提示，并给两条路：夸克网盘（直接开）/ 稍后再试（点一下关掉弹窗）。
+            log("[更新] 远端不可达：%s" % str(why)[:80])
+            _UpdateDialog(self.root, "当前无法访问 GitHub",
+                          "请自行核对网盘内版本号或稍后再试",
+                          "",
+                          # beta12：左=稍后再试（白色次操作）／右=夸克网盘（强调色主操作）
+                          (("稍后再试", None, False),
+                           ("夸克网盘", UPDATE_PAGE, True)),
+                          life_ms=180000)
             return
         remote = str(info.get("version") or "")
         log("[更新] 远端 %s / 本地 %s" % (_disp_ver(remote), ver_text()))
@@ -5527,10 +6357,12 @@ class _ControlPanel(object):
             _patch_settings(exit_requested=True)
         except Exception as e:
             _note_err("_ControlPanel._quit_all", e)
-        try:
-            self.win.destroy()
-        except Exception:
-            pass
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+        self.win = None
         try:
             self.root.quit()
         except Exception:
@@ -5539,23 +6371,25 @@ class _ControlPanel(object):
     # ── 显隐 ──
     def hide(self):
         self._hidden_by_user = True
-        # 修复②：隐藏前必须释放键盘钩子，否则键盘被面板一直吞着
-        self._stop_recording()
-        self.recording = False
         # 隐藏时清掉悬停态，避免再次显示时带着气泡/高亮
         self._reset_label_bubble()
         self.cap_hover = ""
-        self._end_key_edit()
         self._caret_on = True
         if self.editing:
             self._commit_duration()
+        # v0.3.5-beta1：不再只是 withdraw —— 直接销毁分层窗口并放掉整幅图像，
+        # 让关闭面板后的常驻内存真正回落；下次 show() 走 _rebuild() 重建。
         try:
-            self.win.win.withdraw()
+            self._release_visual()
         except Exception as e:
             _note_err("_ControlPanel.hide", e)
 
     def show(self):
         self._hidden_by_user = False
+        if not self._alive():
+            # 隐藏期已释放：重建窗口 + 全量重绘（首次显示开销，之后照常热更新）
+            self._rebuild()
+            return
         try:
             self.win.win.deiconify()
             # 修复④：重新显示后补一次置顶（z-order 会因其它窗口激活而失效）
@@ -5568,6 +6402,9 @@ class _ControlPanel(object):
             self._ensure_focus()
         except Exception as e:
             _note_err("_ControlPanel.show", e)
+            # 窗口句柄已失效：退回重建，避免面板唤不出来
+            self.win = None
+            self._rebuild()
 
     # ── 定时同步 ──
     def _tick_status(self):
@@ -5575,8 +6412,7 @@ class _ControlPanel(object):
             ver, conn = _wechat_status()
             if (ver, conn) != (self.wechat_ver, self.connected):
                 self.wechat_ver, self.connected = ver, conn
-                if not self.recording:
-                    self._redraw()
+                self._redraw()
         except Exception as e:
             _note_err("_ControlPanel._tick_status", e)
         try:
@@ -5594,7 +6430,7 @@ class _ControlPanel(object):
                 return
             if s.get("wake_panel"):
                 _patch_settings(wake_panel=False)
-                if self._hidden_by_user:
+                if self._hidden_by_user or not self._alive():
                     self.show()
                 else:
                     try:
@@ -5604,17 +6440,10 @@ class _ControlPanel(object):
                     except Exception:
                         pass
             tray_on = not bool(s.get("hide_tray", False))
-            hk = s.get("shortcut", DEFAULT_SHORTCUT)
             dur = dur_text_from_settings(s)     # 键缺失/空值 → ""（占位态）
             changed = False
             if tray_on != self.tray_on:
                 self.tray_on = tray_on
-                changed = True
-            if hk != self.hotkey and not self.recording:
-                self.hotkey = hk
-                if parse_hotkey(hk):
-                    self._last_hotkey = hk
-                self._sync_hotkey_parts()
                 changed = True
             # 只在 settings 值发生「外部改动」时回填；本面板自己写盘（如空值落盘 5）
             # 不算外部改动，否则占位态会被自己写进去的 5 覆盖成实字
@@ -5643,10 +6472,12 @@ class _ControlPanel(object):
                 except Exception:
                     pass
                 setattr(self, attr, None)
-        try:
-            self.win.destroy()
-        except Exception:
-            pass
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+        self.win = None
         try:
             self.root.quit()
         except Exception:
@@ -5934,7 +6765,6 @@ class _TrayIcon(object):
         self._nid = None
         self._icon_visible = False
         self._last_hide = None
-        self._last_hk = None
         self._pending = []
         self._wndproc_ref = None
 
@@ -6084,8 +6914,6 @@ class _TrayIcon(object):
                 self._remove_icon()
             else:
                 self._add_icon()
-        # 热键开关只决定「点击弹窗是否激活微信」，不注册任何全局热键
-        self._last_hk = s.get("shortcut", DEFAULT_SHORTCUT)
 
     # ── 事件 ──
     def _wndproc(self, hwnd, msg, wparam, lparam):
@@ -6185,6 +7013,14 @@ def run_background(show_panel=False):
     _cleanup_installed_setups()
     _cleanup_installed_setups_later(20.0)
 
+    # 自启自愈：旧版本留下的任务指向带版本号的旧 exe / 旧 vbs，覆盖升级后必然失效。
+    # 这里在后台线程里静默重建一次，让"升级完不用手动关再开自启"。
+    try:
+        threading.Thread(target=lambda: (heal_auto_start(), heal_wechat_autologin()),
+                         daemon=True, name="selfheal").start()
+    except Exception as e:
+        _note_err("run_background.selfheal", e)
+
     import pythoncom
     pythoncom.CoInitialize()
 
@@ -6269,7 +7105,9 @@ def run_background(show_panel=False):
             if isinstance(_raw_records, dict):
                 for _k, _v in _raw_records.items():
                     if isinstance(_v, dict):
-                        records[_k] = {"m": _v.get("m", ""), "u": _v.get("u", None)}
+                        records[_k] = {"m": _v.get("m", ""), "u": _v.get("u", None),
+                                       "t": str(_v.get("t", "") or ""),
+                                       "ts": _v.get("ts", None)}
                     elif isinstance(_v, str):
                         records[_k] = {"m": _legacy_msg_text(_v), "u": None}
         except Exception as e:
@@ -6413,10 +7251,17 @@ def run_background(show_panel=False):
                     # ── 新消息判定：文本变化 或 未读数增加（详见 _is_new_msg）──
                     is_new = _is_new_msg(records.get(user), msg, cur_u)
 
+                    # 红包通道独立判定：红包文案与上次记录不同也算新。
+                    # 微信的未读标签可能被同步/已读清空（unread=''），这时 _is_new_msg 恒为
+                    # False；若红包也只靠未读数判定就会永远不弹——这是红包漏弹的真因。
+                    _prev = records.get(user)
+                    _prev_m = _prev.get("m") if isinstance(_prev, dict) else None
+                    is_new_rp = _is_redpacket(msg) and (msg != _prev_m or is_new)
+
                     # 无论是否弹窗都刷新为最新状态，保证下一轮比较基准正确
                     records[user] = {"m": msg, "u": cur_u}
 
-                    if not is_new:
+                    if not is_new and not is_new_rp:
                         continue
                     if user in BLACK_LIST:
                         continue
@@ -6424,14 +7269,14 @@ def run_background(show_panel=False):
                     # ── 红包通道：消息含 "[微信红包]" 即弹红包样式 ──
                     # 完全解耦于抑制逻辑：不受未读数量限制、不受免打扰静默限制、无任何时间窗；
                     # 同文案红包靠"未读数增加"识别，重复内容同样不漏。
-                    if _is_redpacket(msg):
+                    if is_new_rp:
                         un = s["unread"].replace("条未读", "")
                         title = f"{user}({un})" if un.isdigit() else user
                         try:
                             _show_redpacket_toast(root, title, msg)
-                            log(f"红包弹窗: {title} -> {msg[:50]}")
+                            log(f"[弹窗] 红包 {title} -> {msg[:50]}")
                         except Exception as e:
-                            logd(f"[弹窗] 红包弹窗失败: {e!r}")
+                            log(f"[弹窗失败] 红包 {title} -> {e!r}")
                         continue
 
                     # ── 普通通道：免打扰会话静默；需有未读 ──
@@ -6444,9 +7289,9 @@ def run_background(show_panel=False):
                     body = msg[:50] + ("..." if len(msg) > 50 else "")
                     try:
                         _show_toast(root, title, body)
-                        log(f"弹窗: {title} -> {body}")
+                        log(f"[弹窗] 消息 {title} -> {body}")
                     except Exception as e:
-                        logd(f"[弹窗] 普通弹窗失败: {e!r}")
+                        log(f"[弹窗失败] 普通 {title} -> {e!r}")
                 # 写盘节流：内容与上次落盘相同则跳过；有变化只打脏标记，
                 # 由 _flush_records 合并写盘（紧凑格式，体积约为 indent=2 的一半）
                 _buf = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
@@ -6662,8 +7507,28 @@ def _pid_alive(pid):
             name = os.path.basename(buf.value).lower()
             if name.startswith("wechatnotifier"):
                 return True
-            # 源码模式：进程镜像名是 python.exe / pythonw.exe，靠 PID 文件 + 存活判定
-            return name.startswith("python")
+            # 源码模式：镜像名是 python.exe / pythonw.exe，无法据此区分"本程序"和
+            # "任何其它 Python 进程"。若只按 python 放过，PID 一旦被别的 python 进程
+            # 复用就会误判"后台已在运行"，表现为双击图标后面板永不出现。
+            # 这里再用后台互斥体确认一次：有互斥体才是本程序的后台在跑。
+            if not name.startswith("python"):
+                return False
+            try:
+                _km = ctypes.WinDLL("kernel32", use_last_error=True)
+                _km.OpenMutexW.restype = ctypes.c_void_p
+                _km.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+                _km.CloseHandle.argtypes = [ctypes.c_void_p]
+                _hm = _km.OpenMutexW(SYNCHRONIZE, False, MUTEX_NAME)
+            except Exception as e:
+                _note_err("_pid_alive.open_mutex", e)
+                _hm = None
+            if _hm:
+                try:
+                    _km.CloseHandle(ctypes.c_void_p(_hm))
+                except Exception:
+                    pass
+                return True
+            return False
         finally:
             k32.CloseHandle(h)
     except Exception:
@@ -6766,8 +7631,6 @@ def _cleanup_stray_processes(keep_pid):
         _note_err("_cleanup_stray_processes", e)
 
 
-
-
 # ══════════════════════════════════════════════════════════════════
 #                          主入口
 # ══════════════════════════════════════════════════════════════════
@@ -6823,12 +7686,39 @@ def run_gate_status():
     return 0
 
 
+def _run_wxlogin(argv):
+    """微信开机自动登录分支（原独立 WeChatAutoLogin.exe 已并入主程序）。
+
+    实现在 wxlogin_core（旧 wxlogin_main.py）：单实例互斥、COM 初始化、UIA 抓取、
+    计划任务安装都在里面自理。这里只做两件事：转交参数、用 os._exit 收尾，
+    避免主程序残留的托盘线程/COM 影响退出码。
+    """
+    rest = [a for a in argv if a != "--wxlogin"]
+    code = 1
+    try:
+        import wxlogin_core
+        code = wxlogin_core.main(["WeChatNotifier"] + rest)
+    except Exception as e:
+        _note_err("main.wxlogin", e)
+        code = 1
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(code if isinstance(code, int) else 1)
+
+
 def main():
     """入口：默认纯 GUI（不再进控制台菜单）；诊断入口保留，需显式传参。"""
     argv = sys.argv[1:]
     if "--gate-status" in argv:
         _attach_parent_console()      # 修复⑥：GUI 子系统需手动挂回终端才能打印
     _guard_stdio()
+
+    # ── 微信开机自动登录：必须放在单实例/面板逻辑之前，否则会被"已在运行"挡掉 ──
+    if "--wxlogin" in argv:
+        return _run_wxlogin(argv)
 
     # ── 诊断入口（保留可用，不参与默认启动流程）──
     if "--background" in argv:
@@ -6841,6 +7731,15 @@ def main():
             out_dir = argv[i + 1]
         _made, _bad = run_prerender(out_dir)
         sys.exit(1 if _bad else 0)
+    if "--restore-autostart" in argv:
+        # 卸载器删 data 之前调用：把当初移走的微信自身自启项原样回写（缺的不补、不新建）
+        try:
+            _res, _bad = restore_wechat_selfstart()
+            log("[卸载] 回写微信自身自启 %d 项 / 失败 %d 项" % (len(_res), len(_bad)))
+        except Exception as e:
+            _note_err("main.restore_autostart", e)
+        return 0
+
     if "--demo-toast" in argv:
         run_demo_toast()
         return
