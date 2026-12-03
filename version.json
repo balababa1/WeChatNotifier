@@ -1,10 +1,10 @@
 {
   "version": "0.3.6",
   "installers": [
-    "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.6/WeChatNotifier_Setup_v0.3.6.exe",
+    "https://gitee.com/bulibenben/WeChatNotifier/releases/download/v0.3.6/WeChatNotifier_Setup_v0.3.6.exe",
     "https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.6/WeChatNotifier_Setup_v0.3.6.exe"
   ],
-  "installer": "https://gh-proxy.org/https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.6/WeChatNotifier_Setup_v0.3.6.exe",
+  "installer": "https://gitee.com/bulibenben/WeChatNotifier/releases/download/v0.3.6/WeChatNotifier_Setup_v0.3.6.exe",
   "sha256": "073a0ebc87308de07e11135bee7f8ba0968a2cbb22dac8c22b9ba57555b7db2f",
   "size": 11781349,
   "url": "https://pan.quark.cn/s/14de3441a9de",
