@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """WinHTTP（winhttp.dll）纯 ctypes 封装，替代 urllib.request 的 HTTPS 请求。
 
 存在的理由：整个程序只有「检查更新 / 下载安装包」两处走网络，为此在包里
@@ -15,7 +15,7 @@
 """
 import ctypes
 import ctypes.wintypes as w
-import time
+# v0.3.6: import time 删除（pyflakes 判定零引用）
 
 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY = 0
 WINHTTP_ACCESS_TYPE_NAMED_PROXY = 3

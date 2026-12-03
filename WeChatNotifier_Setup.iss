@@ -1,8 +1,8 @@
-; WeChatNotifier 安装包脚本
+﻿; WeChatNotifier 安装包脚本
 ; AppId 一经发布必须永远固定，改动会导致覆盖安装识别不到旧路径，变成装出两份
 
 #define MyAppName "WeChatNotifier"
-#define MyAppVersion "0.3.5"
+#define MyAppVersion "0.3.6"
 #define MyAppExeName "WeChatNotifier.exe"
 #define MyAppPublisher "balababa1"
 #define SrcDir "dist\WeChatNotifier"
@@ -63,6 +63,12 @@ Type: files; Name: "{app}\_internal\libssl-3.dll"
 Type: files; Name: "{app}\_internal\libcrypto-3.dll"
 Type: files; Name: "{app}\_internal\_ssl.pyd"
 Type: files; Name: "{app}\_internal\_hashlib.pyd"
+; v0.3.6 瘦身：spec 已 exclude win32ui/pythonwin，并剔除 _tcl_data 的 tzdata/msgs，
+; 从旧版直接升级时旧文件不会被自动覆盖消失，这里先清掉，避免升级后体积回涨
+Type: files; Name: "{app}\_internal\win32ui.pyd"
+Type: filesandordirs; Name: "{app}\_internal\pythonwin"
+Type: filesandordirs; Name: "{app}\_internal\_tcl_data\tzdata"
+Type: filesandordirs; Name: "{app}\_internal\_tcl_data\msgs"
 
 [Files]
 ; 程序本体

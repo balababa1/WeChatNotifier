@@ -60,7 +60,11 @@ a = Analysis(
         # 排除后 libssl-3.dll / libcrypto-3.dll / _ssl.pyd / _hashlib.pyd 共约 5.93MB 不再入包。
         # hashlib 仍保留：它缺 _hashlib 会自动回退到内置 _sha256，安装包 sha256 校验不受影响。
         'ssl', '_ssl', '_hashlib',
-        'PIL._avif', 'PIL._webp', 'PIL._imagingcms', 'PIL.ImageCms', 'PIL.PdfParser', 'PIL.MpoImagePlugin', 'PIL.ImageQt', 'PIL.ImageTk', 'PIL.ImageShow', 'PIL.FitsImagePlugin', 'PIL.Jpeg2KImagePlugin', 'PIL.TiffImagePlugin'
+        'PIL._avif', 'PIL._webp', 'PIL._imagingcms', 'PIL.ImageCms', 'PIL.PdfParser', 'PIL.MpoImagePlugin', 'PIL.ImageQt', 'PIL.ImageTk', 'PIL.ImageShow', 'PIL.FitsImagePlugin', 'PIL.Jpeg2KImagePlugin', 'PIL.TiffImagePlugin',
+        # v0.3.6 瘦身第一刀：win32ui / pythonwin 是 pywin32 的 MFC 窗口扩展与 PythonWin IDE 组件，
+        # 只服务图形 IDE；本程序界面全部 tkinter + GDI 自绘，全工程零 import（win32com 仍需保留，
+        # wxlogin_core 用 win32com.client 走 UIA）。排除后少 1.07MB。
+        'win32ui', 'pythonwin', 'pywin32_testutil'
     ]
 )
 pyz = PYZ(a.pure)
@@ -82,7 +86,20 @@ def _drop(items, pred, what):
 
 a.binaries = _drop(a.binaries, lambda p: "UIAutomationClient_VC140_X86" in p, "32位 UIAutomation DLL")
 
+# v0.3.6 瘦身第二刀（兜底）：win32ui / pythonwin 若仍被 hook 收进来，按路径剔除
+a.binaries = _drop(a.binaries,
+                   lambda p: ("win32ui" in p.lower()) or ("pythonwin" in p.lower()),
+                   "pywin32 IDE 组件")
+
+# v0.3.6 瘦身第三刀：Tcl 的 tzdata（609 个文件，只服务 clock -timezone）
+# 与 msgs（127 个文件，只服务 Tcl 错误信息本地化）。本程序 tk 只当窗口容器，
+# 不调用 clock format、不显示 Tcl 原生报错文本，两者确定用不上。
+a.datas = _drop(a.datas,
+                lambda p: ("_tcl_data/tzdata/" in p.replace("\\", "/"))
+                          or ("_tcl_data/msgs/" in p.replace("\\", "/")),
+                "Tcl tzdata / msgs")
+
 exe = EXE(
-    pyz, a.scripts, [], exclude_binaries=True, name='WeChatNotifier', debug=False, bootloader_ignore_signals=False, strip=False, upx=True, console=False, disable_windowed_traceback=False, argv_emulation=False, target_arch=None, codesign_identity=None, entitlements_file=None, icon=['data\\wechat_new.ico'], version='version_info_v0.3.5.txt'
+    pyz, a.scripts, [], exclude_binaries=True, name='WeChatNotifier', debug=False, bootloader_ignore_signals=False, strip=False, upx=True, console=False, disable_windowed_traceback=False, argv_emulation=False, target_arch=None, codesign_identity=None, entitlements_file=None, icon=['data\\wechat_new.ico'], version='version_info_beta025d.txt'
 )
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=True, upx_exclude=[], name='WeChatNotifier')

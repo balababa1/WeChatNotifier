@@ -2,6 +2,7 @@
 build/
 dist/
 *.spec
+!WeChatNotifier_beta025d.spec
 
 # Python
 __pycache__/
@@ -16,6 +17,23 @@ data/*
 !data/wechat_new.ico
 !data/notify.wav
 !data/settings.example.json
+
+# 旧源码与本地备份（不上传）
+_backup/
+*.bak_*
+*.bak_orig
+tools/backup/
+tools/reports/
+wxlogin_build/wxlogin_main.py
+wxlogin_build/wx_uia_gate.py
+
+# 开发辅助脚本（不上传）
+tools/gh_mirror_probe.py
+tools/mirror_candidates.txt
+
+# 构建与安装日志
+*.log
+*.err
 
 # IDE
 .vscode/

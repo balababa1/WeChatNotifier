@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 微信开机自动登录 v3.0
 
@@ -17,12 +17,12 @@ from __future__ import annotations
 import configparser
 import ctypes
 import os
-import shutil
+# v0.3.6: import shutil 删除（pyflakes 判定零引用）
 import subprocess
 import sys
 import threading
 import time
-import traceback
+# v0.3.6: import traceback 删除（pyflakes 判定零引用）
 from ctypes import wintypes
 
 import win32api
@@ -673,11 +673,38 @@ def classify(pids):
     return (state, hwnd)
 
 
+def _force_normal_priority(pid: int, prio_cls: int = 0x00000020) -> bool:
+    """把刚拉起的进程提回 NORMAL_PRIORITY_CLASS。
+
+    计划任务已显式写 <Priority>5，正常不会降级；这里只兜「拉起那一刻被外部工具
+    或电量策略调低」的情况。Windows 子进程继承父进程优先级类，所以微信主进程
+    一旦是 BelowNormal，它的界面线程也跟着慢，表现为卡顿。
+
+    只操 p.pid 这一个主进程句柄，不遍历 Weixin.exe —— 微信给渲染子进程设的
+    BelowNormal 是它自己的调度策略，不能动。
+    """
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.OpenProcess(0x0200, False, int(pid))   # PROCESS_SET_INFORMATION
+        if not h:
+            return False
+        try:
+            return bool(k32.SetPriorityClass(h, prio_cls))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
 def launch_weixin(exe: str) -> bool:
     if not exe or not os.path.isfile(exe):
         return False
     try:
-        subprocess.Popen(
+        p = subprocess.Popen(
             [exe],
             cwd=os.path.dirname(exe),
             close_fds=True,
@@ -686,6 +713,7 @@ def launch_weixin(exe: str) -> bool:
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
         )
+        _force_normal_priority(p.pid)   # 失败无所谓，任务级 Priority 才是主线
         return True
     except Exception:
         return False
