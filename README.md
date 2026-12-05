@@ -18,6 +18,10 @@
 
 <p align="center"><b>控制面板</b> —— 停留时间、托盘图标、开机自启、测试弹窗与检测更新</p>
 
+<p align="center"><img src="assets/01-panel-light.png" width="330" alt="控制面板（浅色）"></p>
+
+<p align="center"><b>控制面板（浅色）</b> —— 同一面板的浅色模式，深色 / 浅色一键切换</p>
+
 <p align="center"><img src="assets/02-toast.png" width="460" alt="新消息通知"></p>
 
 <p align="center"><b>新消息通知</b> —— 联系人、未读条数、消息预览，点一下跳到微信</p>
@@ -25,6 +29,14 @@
 <p align="center"><img src="assets/03-redpacket.png" width="460" alt="红包提醒"></p>
 
 <p align="center"><b>红包提醒</b> —— 识别到红包消息时切换红包样式，并播放提示音（只提醒，不代抢）</p>
+
+<p align="center"><img src="assets/04-popup-color-window.png" width="380" alt="修改弹窗颜色"></p>
+
+<p align="center"><b>修改弹窗颜色</b> —— 取色盘自由选色、可调透明度，改完即时生效</p>
+
+<p align="center"><img src="assets/05-popup-color-effect.png" width="340" alt="弹窗颜色实时测试效果"></p>
+
+<p align="center"><b>弹窗颜色实时测试效果</b> —— 面板下方直接弹出新颜色的通知卡片，所见即所得</p>
 
 ## 主要功能
 

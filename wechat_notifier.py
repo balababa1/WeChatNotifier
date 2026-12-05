@@ -43,14 +43,23 @@ WX_AS_BAK_D   = DATA_DIR / "wechat_autostart_backup_files"
 # ── 常量 ──
 # 版本号单一真源：本地测试统一用 betaN 命名（beta1、beta2…），
 # 正式发版才改回 0.3.x 数字段。beta 标签不进 exe 版本资源（见 _is_beta_tag）。
-VERSION = "0.3.6"
+VERSION = "0.3.7"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
-# 远端版本清单：beta11 起只走 api.github.com（raw.githubusercontent.com 国内基本不通，
-# 先试 raw 只是白白多等一个超时）。失败直接按「无法访问 GitHub」处理，不再回落网盘。
-UPDATE_VER_URLS = (
-    "https://api.github.com/repos/balababa1/WeChatNotifier/contents/version.json",
-)
+# 远端版本清单（按序尝试，前一个连不上/超时/内容不合法才试下一个）：
+#   1) Gitee 仓库根 version.json 原始文件（国内可达性最好，直出 JSON 原文）
+#   2) GitHub contents API（海外链路兜底，走 base64 content 解码）
+# 两处 version.json 同源同结构（Gitee raw/main 与 GitHub contents 解码后 sha256 一致），
+# 故解析逻辑完全复用，不需要为 Gitee 单写一套。
+# 地址选型实测（src 运行、6s 超时）：
+#   https://gitee.com/bulibenben/WeChatNotifier/raw/master/version.json → 404（默认分支是 main）
+#   https://gitee.com/bulibenben/WeChatNotifier/raw/main/version.json   → 200，≈316ms，589B
+#   https://gitee.com/api/v5/repos/bulibenben/WeChatNotifier/contents/version.json → 200，≈165ms，
+#       但返回 base64 包一层（还要 1365B），且 ref=master 会返回空数组 []，不如 raw 直出稳。
+GITEE_VER_URL = "https://gitee.com/bulibenben/WeChatNotifier/raw/main/version.json"
+GITHUB_VER_URL = ("https://api.github.com/repos/balababa1/WeChatNotifier"
+                  "/contents/version.json")
+UPDATE_VER_URLS = (GITEE_VER_URL, GITHUB_VER_URL)
 BLACK_LIST   = {"服务号", "公众号", "文件传输助手", "折叠的聊天", "服务通知", "微信团队"}
 TIME_WORDS   = {"昨天", "今天", "上午", "下午", "刚刚"}
 
@@ -242,8 +251,9 @@ _SETTINGS_DEFAULTS = {
     "db_storage_cache": {},
     # v0.3.5beta1：界面主题（dark / light），面板底栏的分段控件直接写这里
     "theme": "dark",
-    # 自定义底色（用户点色盘选的）：{"panel": [r,g,b], "toast": [r,g,b],
-    #   "panel_a": int, "toast_a": int}；留空 {} = 整套跟随 dark / light
+    # beta14：自定义弹窗底色（用户点取色窗选的）：{"toast": [r,g,b], "toast_a": int}
+    #   只允许这两个键；panel / panel_a 属于老版本脏数据，读入即清洗丢弃。
+    #   留空 {} = 弹窗也整套跟随 dark / light
     "theme_custom": {},
 }
 
@@ -1572,6 +1582,29 @@ def _vert_grad(w, h, top, bot):
 
 
 _toast_static_cache = {}          # (w,h,s) -> (shadow_1x, overlay_1x, mask_1x)
+# beta18：面板玻璃底（_render_toast_bg_solid，面板尺寸）实际用到的 _toast_static
+#   键。面板关闭时 toast_static 只保留这些键，其余弹窗尺寸项照清——面板重开的
+#   _rebuild 要走 _render_toast_bg_solid，缺了面板尺寸项首帧要多花约 200ms。
+_PANEL_TOAST_KEYS = set()         # {(w, h, s), ...} 面板尺寸的静态底板键
+_TOAST_AC_ROWS = 224              # 4x 合成按行分带的单带高度（见 _ac_bands）
+
+
+def _ac_bands(dst, src, rows=_TOAST_AC_ROWS):
+    """按行分带做 alpha_composite，逐像素结果与整图合成完全一致。
+
+    存在的理由：4x 超采样画布（如 1920x1792）上一次 alpha_composite 是 Pillow 内部
+    不释放 GIL 的整图 C 循环，实测单次约 7ms；预热线程与主线程争 GIL 时会把主线程
+    的 after 回调推迟到 11ms 以上。按 224 行分带后单次合成降到 1ms 量级，主线程帧
+    间隔稳定在 8ms 预算内。合成是逐像素运算、各带互不重叠，故像素级等价。
+    """
+    W, H = dst.size
+    y = 0
+    while y < H:
+        h = rows if (H - y) > rows else (H - y)
+        dst.alpha_composite(src.crop((0, y, W, y + h)), (0, y))
+        y += h
+    return dst
+
 
 
 def _toast_static(w, h, s):
@@ -1620,13 +1653,13 @@ def _toast_static(w, h, s):
         ring = ring.point(lambda v: int(v * GS_GA / pk)).resize((KW, KH), Image.LANCZOS)
         glow = Image.new("RGBA", (KW, KH), (255, 255, 255, 0))
         glow.putalpha(ring)
-        lay.alpha_composite(glow)
+        _ac_bands(lay, glow)
     bd = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
     ImageDraw.Draw(bd).rounded_rectangle(
         [P * S, P * S, (P + w) * S - 1, (P + h) * S - 1], radius=R * S,
         outline=(GS_BC[0], GS_BC[1], GS_BC[2], GS_BA),
         width=max(1, int(GS_BW * s * S)))
-    lay.alpha_composite(bd)
+    _ac_bands(lay, bd)
     hi = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
     ImageDraw.Draw(hi).rounded_rectangle(
         [P * S + S, P * S + S, (P + w) * S - S - 1, (P + h) * S - S - 1],
@@ -1635,7 +1668,7 @@ def _toast_static(w, h, s):
     a_ch = Image.composite(hi.getchannel("A"),
                            Image.new("L", (KW, KH), 0), _diag_mask(KW, KH))
     hi.putalpha(a_ch.point(lambda v: int(v * GS_HA / 255)))
-    lay.alpha_composite(hi)
+    _ac_bands(lay, hi)
     # v0.3.5beta2：降采样滤波 LANCZOS → BOX。
     # LANCZOS 在「深色细线 + 浅色底」这种最高对比边缘上会产生振铃过冲，
     # 1px 描边降到 1x 后表现为一圈明暗交替的毛刺，就是用户看到的锯齿；
@@ -1673,12 +1706,16 @@ def _render_toast_bg(w, h, s, gx=None, gy=None, color=None):
                                   color=(tuple(color) if color else PANEL_SOLID),
                                   alpha=NT_ALPHA)
 
-def _render_toast_text(w, h, s, title, body, ink=None):
+def _render_toast_text(w, h, s, title, body, ink=None, ink_set=None):
     """普通弹窗文字层（画布尺寸，内容区偏移 P），带柔和投影
 
     ink 非空时整体换字色：强调色底偏亮，白字只有 2.8:1，必须换深墨才够读。
+    ink_set 非空时直接指定 (标签, 标题, 正文) 三档完整 RGBA 字色，优先于 ink：
+    弹窗底被改成任意颜色后三档字色必须一起翻，只翻一档会出现标签与正文不同色。
     """
-    key = ("nt_txt", w, h, title, body, (tuple(ink) if ink else None))
+    key = ("nt_txt", w, h, title, body,
+           (tuple(ink) if ink else None),
+           (tuple(tuple(c) for c in ink_set) if ink_set else None))
     cached = _text_cache.get(key)
     if cached is not None:
         return cached
@@ -1695,7 +1732,9 @@ def _render_toast_text(w, h, s, title, body, ink=None):
     f_b = _load_font(False, _pt2px(10, s) * S)
 
     c_tag, c_main, c_sub = NT_TEXT_TAG, NT_TEXT_MAIN, NT_TEXT_SUB
-    if ink:
+    if ink_set:
+        c_tag, c_main, c_sub = (tuple(ink_set[0]), tuple(ink_set[1]), tuple(ink_set[2]))
+    elif ink:
         _r, _g, _b = [max(0, min(255, int(v))) for v in tuple(ink)[:3]]
         c_tag, c_main, c_sub = ((_r, _g, _b, 170), (_r, _g, _b, 255), (_r, _g, _b, 205))
 
@@ -1874,11 +1913,18 @@ PANEL_DARK_A = 240
 #         故同时把 GS_SHADOW 不透明度 0.05 → 0.02、GS_HA 56 → 40。
 
 
-def _render_toast_bg_solid(w, h, s, color=None, alpha=255):
+def _render_toast_bg_solid(w, h, s, color=None, alpha=255, keep=False):
     """固定色面板底（不抓屏）：竖直微渐变 + 同一套阴影/描边/高光。返回 (canvas, P)。"""
     from PIL import Image
     base = PANEL_SOLID if color is None else tuple(color)
     shadow, overlay, mask = _toast_static(w, h, s)
+    if keep:
+        # beta18：面板玻璃底登记这组尺寸，供 _clear_warm_caches 在关闭时区分
+        #   「面板要留」与「弹窗可清」的 toast_static 项。
+        try:
+            _PANEL_TOAST_KEYS.add((int(w), int(h), round(float(s), 3)))
+        except Exception as e:
+            _note_err("_render_toast_bg_solid.keep", e)
     P = int(GLASS_PAD * s)
     CW, CH = w + 2 * P, h + 2 * P
     # 面板底色按用户要求做成纯黑，去掉 ±6 级差微渐变（同色上下铺，
@@ -2376,12 +2422,15 @@ def _show_hint_toast(root):
         _note_err("_show_hint_toast", e)
 
 
-def _show_toast(root, title, body):
+def _show_toast(root, title, body, color=None):
     """普通消息弹窗（分层窗口 + PIL 超采样，右下角，位置与红包弹窗一致）
 
     底色只跟随「弹窗底」：默认取当前主题 token 的 toast（深 #141416 / 浅 #FCFCFD），
     用户在调色盘里自定过弹窗底色时优先用自定义值，并按底色亮度自动配字色。
     强调色不参与弹窗底填充——它只服务按钮与选中态。
+
+    color 非空时忽略主题，直接用该色当弹窗底（只给取色窗「测试弹窗」预览用：
+    走的就是本条链路，尺寸/圆角/阴影/字号/字色自适应/右下角定位与主面板完全一致）。
     """
     s = _get_scale_cached(root)
     nw = int(NOTIFY_W * s)
@@ -2414,22 +2463,35 @@ def _show_toast(root, title, body):
     y = base_y
 
     # 底色只走「弹窗底」：默认 = 当前主题 token 的 toast，其次退回 panel。
-    # 用户自定义过弹窗底色时优先自定义值，并按亮度自动决定字色（浅底走深墨，深底走白）。
-    _rgb, _ink = None, None
-    try:
-        _tk = _theme_tokens(get_theme(), get_theme_custom())
-        _cust = (get_theme_custom() or {}).get("toast")
-        if _cust:
-            _rgb = tuple(int(v) for v in list(_cust)[:3])
-            _lum = 0.299 * _rgb[0] + 0.587 * _rgb[1] + 0.114 * _rgb[2]
-            _ink = (24, 20, 16) if _lum > 140 else None
-        else:
-            _rgb = tuple(int(v) for v in (_tk.get("toast") or _tk["panel"]))[:3]
-    except Exception as e:
-        _note_err("_show_toast.theme", e)
-        _rgb, _ink = None, None
+    # 字色统一由 _toast_ink_set 按「最终底色亮度」推导（深 / 浅主题同一套逻辑）：
+    # 旧实现在这里只看自定义色的 RGB、且亮底才换深墨、其余退回当前主题字色——
+    # 浅色主题的 nt_* 本身就是深墨，于是「浅色主题 + 深色弹窗底」仍画深墨字（看不清）。
+    _rgb, _ta = None, None
+    if color is not None:
+        # 取色窗「测试弹窗」：底色用当前选取色，字色沿用同一套亮度阈值自动适配，
+        # 其余（尺寸 / 圆角 / 阴影 / 字号 / 位置）全部走本条链路，不另造一套窗口。
+        try:
+            _rgb = tuple(int(v) for v in tuple(color)[:3])
+        except Exception as e:
+            _note_err("_show_toast.color", e)
+            _rgb = None
+        _ta = int(NT_ALPHA)
+    if _rgb is None:
+        try:
+            _tk = _theme_tokens(get_theme(), get_theme_custom())
+            _cust = (get_theme_custom() or {}).get("toast")
+            if _cust:
+                _rgb = tuple(int(v) for v in list(_cust)[:3])
+            else:
+                _rgb = tuple(int(v) for v in (_tk.get("toast") or _tk["panel"]))[:3]
+            _ta = _tk.get("toast_a")
+        except Exception as e:
+            _note_err("_show_toast.theme", e)
+            if color is None:
+                _rgb, _ta = None, None
+    _ink_set = _toast_ink_set(_rgb, _ta) if _rgb is not None else None
     bg, _ = _render_toast_bg(nw, nh, s, x, y, color=_rgb)
-    img = _compose(bg, _render_toast_text(nw, nh, s, title, body, ink=_ink))
+    img = _compose(bg, _render_toast_text(nw, nh, s, title, body, ink_set=_ink_set))
     tw = _LayeredToast(root, img, x - P, y - P, const_alpha=NT_ALPHA,
                        fade=_scale_px(GLASS_FADE, s))
 
@@ -2819,19 +2881,55 @@ def _is_new_msg(prev, msg, cur_u):
 # 只缓存控件对象本身；GetChildren 返回的会话项每轮都重新读取（内容会变）。
 # 缓存失效（Exists 返回 False / 抛异常）自动回退到完整深搜，且失败轮不更新去重记录，
 # 因此不会漏消息，只会延迟 1-2 秒。
-# ── 空结果诊断（issue #1 补充建议）──
-# 原实现读不到会话时完全静默（error.log 为空），用户无法自查。
-# 现按"连续 N 轮"限频落盘: 正常轮次零日志，只有持续失败才写一次，不会刷屏。
+# ── 空结果诊断（issue #1 补充建议 / v0.3.7 降噪改造）──
+# 历史：原实现读不到会话时完全静默，用户无法自查，故按"连续 N 轮"限频写 error.log。
+# v0.3.7：真机日志里刷屏的正是这类提示 ——
+#     「read_sessions 连续 5 轮读不到会话: 直连未找到会话表 mmui::XTableView」
+#     「连续 100 轮读不到会话: 主窗口下未找到会话列表控件」
+# 而它们全部属于「微信未启动 / 主窗口或会话表控件尚未就绪 / 当前账号无会话」这类
+# **预期状态**，并非故障：每次开机、每次微信重登都会稳定产生一遍，把 error.log 灌满，
+# 反而让真正该看的异常被淹没。故改为：
+#   ① 内存态计数 _EMPTY_STREAK[0] 语义不变（_clear_empty 照旧归零，供上层调度使用）；
+#   ② 最近 _EMPTY_TRACE_MAX 条原因留在内存 _EMPTY_TRACE，供诊断按需读取，不落盘；
+#   ③ 默认不写任何日志文件；只有显式设环境变量 WECHATNOTIFIER_LOG_EMPTY=1 时，
+#      才按原限频规则（第 5 轮、之后每 100 轮）写一次 error.log，便于按需排障。
+# 边界：控件存在但枚举/读取抛异常、非预期异常类型不经过本函数，
+#       仍由 read_sessions 的 except 分支与 _note_err 照常记录，降噪不影响真异常可见性。
 _EMPTY_STREAK = [0]
 _EMPTY_WARN_AT = 5
+_EMPTY_LOG_ENV = "WECHATNOTIFIER_LOG_EMPTY"
+_EMPTY_TRACE_MAX = 50
+_EMPTY_LAST = [""]
+_EMPTY_TRACE = []
+
+
+def _empty_log_on():
+    """是否允许把「读不到会话」这类预期状态写进 error.log（默认关闭）。"""
+    try:
+        return str(os.environ.get(_EMPTY_LOG_ENV, "")).strip().lower() in (
+            "1", "true", "yes", "on")
+    except Exception:
+        return False
 
 
 def _note_empty(reason):
-    """连续 _EMPTY_WARN_AT 轮读不到会话时，把原因写进 error.log（限频）。"""
+    """记一轮「读不到会话」。v0.3.7 起默认只留内存态，不写任何日志文件。
+
+    触发限频（第 _EMPTY_WARN_AT 轮、之后每 20*_EMPTY_WARN_AT 轮）且
+    _EMPTY_LOG_ENV 打开时，才写入 error.log（按需排障用）。
+    """
     _EMPTY_STREAK[0] += 1
     n = _EMPTY_STREAK[0]
+    try:
+        _EMPTY_LAST[0] = reason
+        _EMPTY_TRACE.append((datetime.now().strftime("%H:%M:%S"), reason))
+        if len(_EMPTY_TRACE) > _EMPTY_TRACE_MAX:
+            del _EMPTY_TRACE[:-_EMPTY_TRACE_MAX]
+    except Exception:
+        pass
     if n == _EMPTY_WARN_AT or (n > _EMPTY_WARN_AT and n % (20 * _EMPTY_WARN_AT) == 0):
-        _note_err("read_sessions 连续 %d 轮读不到会话: %s" % (n, reason))
+        if _empty_log_on():
+            _note_err("read_sessions 连续 %d 轮读不到会话: %s" % (n, reason))
 
 
 def _clear_empty():
@@ -4061,8 +4159,8 @@ P_Y_ROW2 = 148
 P_Y_ROW_LOGIN = 196
 P_Y_COLOR = 244                    # 「修改弹窗颜色」行
 P_Y_G2, P_Y_ROW3, P_Y_ROW4 = 292, 320, 368
-P_Y_GHOST, P_Y_PRIMARY = 430, 430
-P_GHOST_H, P_PRIMARY_H = 48, 48
+P_Y_GHOST = 430
+P_GHOST_H = 48
 P_LINK_H = 24                      # 链接胶囊高度（与底栏胶囊同基线视觉）
 P_GHOST_PADX = 24                  # 测试弹窗胶囊左右内边距
 # v0.3.0 修复④：快捷键行改为「外层胶囊圈住 Ctrl / Alt 两枚可点亮小胶囊
@@ -4106,8 +4204,6 @@ P_FONT = dict(title=13.75, ver=9.0, author=9.0, status=11.25, group=9.75,
               cap=11.75, menu=11.5)
 
 # ── E3 / E4 / E6：图标与气泡常量 ──
-P_POWER_S, P_POWER_STROKE = 14, 1.25   # 电源图标外框 / 描边
-P_POWER_GAP = 8                        # 电源图标与「退出通知器」文字间距
 # ── v0.3.0 修复②：问号图标整体删除，气泡改由行标签文本区悬停触发 ──
 P_LABEL_HOVER_MS = 100                 # v0.3.1：悬停满 100ms 即显示气泡（原 500ms）
 P_LABEL_LEAVE_MS = 100                 # v0.3.1：移开 100ms 后气泡消失（原 500ms，兼作 <Leave> 去抖窗口）
@@ -4148,15 +4244,84 @@ P_CLOSE_LINE_HOT = _hexa("E0582B", 199)   # #E0582B 78%
 P_CLOSE_INK_HOT  = _hexa("E0582B", 255)
 
 # ── v0.3.1：底部两枚网页胶囊（GitHub / 检测更新），右对齐，宽度按墨迹 + 等距 padding ──
-P_FOOT_H, P_FOOT_R = 24, 10
-P_FOOT_GAP, P_FOOT_BOTTOM = 8, 20
-P_FOOT_PADX, P_FOOT_PT = 12, 8.25
+P_FOOT_R = 10
+P_FOOT_GAP = 8
+P_FOOT_PT = 8.25
 P_FOOT_FILL     = (255, 255, 255, 26)
 P_FOOT_LINE     = (255, 255, 255, 66)
 P_FOOT_INK      = (242, 237, 228, 200)
 P_FOOT_FILL_HOT = (255, 255, 255, 46)
 P_FOOT_LINE_HOT = (255, 255, 255, 110)
 P_FOOT_INK_HOT  = (242, 237, 228, 255)
+# beta12：底栏悬停字色不再写死「亮字」，改为按胶囊真实底色亮度自适应 ——
+# 「发送一条测试弹窗」是恒定纯白胶囊，悬停只叠一层白高光，底色仍是白的，
+# 再往上画 (242,237,228) 的亮字就成了白底白字，肉眼近乎看不见。
+_FOOT_INK_DARK = (26, 26, 28, 255)
+
+
+def _blend_rgba(fill, bg_rgb):
+    """把带 alpha 的 fill 叠到不透明底色 bg_rgb 上，返回合成后的不透明色。"""
+    a = (float(fill[3]) if len(fill) > 3 else 255.0) / 255.0
+    a = max(0.0, min(1.0, a))
+    return tuple(int(round(float(fill[i]) * a + float(bg_rgb[i]) * (1.0 - a)))
+                 for i in range(3))
+
+
+def _ink_on_bg(bg_rgb):
+    """底色偏亮 → 深墨字；偏暗 → 亮字。亮度用 0.299/0.587/0.114，阈值 140。"""
+    lum = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]
+    return _FOOT_INK_DARK if lum > 140.0 else P_FOOT_INK_HOT
+
+
+def _ink_on_bg_soft(bg_rgb):
+    """同 _ink_on_bg，但暗底返回常态字色 P_FOOT_INK（保留原本 200 的柔和 alpha）。"""
+    lum = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]
+    return _FOOT_INK_DARK if lum > 140.0 else P_FOOT_INK
+
+
+# ── 弹窗（toast）三档字色：只由「最终底色的亮度极性」决定，与当前深浅主题无关 ──
+# 亮底 → 深墨字；暗底 → 亮字。两组取值分别等于浅 / 深色主题的
+# nt_tag / nt_main / nt_sub，因此主题默认底色（深 #141416 / 浅 #FCFCFD）下
+# 渲染结果与改造前逐字节一致；只有「浅色主题 + 深色自定义弹窗底」这类跨极性组合
+# 才会翻转字色（旧实现固定沿用当前主题字色，故浅色下改深底后文字仍是深墨、看不清）。
+_TOAST_INK_LIGHT_BG = ((28, 30, 34, 172), (28, 30, 34, 255), (28, 30, 34, 205))
+_TOAST_INK_DARK_BG = ((242, 237, 228, 172), (255, 255, 255, 255), (242, 237, 228, 205))
+_TOAST_INK_LUM = 140.0
+# 弹窗浮在桌面之上，背后内容不可预知，故取中性灰作合成参考底；
+# 这样「同一个底色 + 同一个 toast_a」在深 / 浅主题下必然得到同一组字色。
+_TOAST_INK_REF_BG = (128, 128, 128)
+
+
+def _toast_ink_set(toast_rgb, toast_a=None, base_rgb=None):
+    """按「弹窗最终底色」的亮度取 (标签, 标题, 正文) 三档字色。
+
+    最终底色 = 弹窗底色按 toast_a 叠到参考底（默认中性灰 _TOAST_INK_REF_BG）；
+    纯色（toast_a=None → 255）与带透明度两种情形走同一行公式，深 / 浅主题走同一套
+    逻辑，判定结果只取决于底色本身，与当前主题无关。
+    """
+    try:
+        base = tuple(base_rgb) if base_rgb is not None else _TOAST_INK_REF_BG
+        fill = [max(0, min(255, int(round(float(v))))) for v in tuple(toast_rgb)[:3]]
+        if len(fill) < 3:
+            fill = list(base)[:3]
+        a = 255 if toast_a is None else max(0, min(255, int(toast_a)))
+        bg = _blend_rgba((fill[0], fill[1], fill[2], a), base)
+        lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+        return _TOAST_INK_LIGHT_BG if lum > _TOAST_INK_LUM else _TOAST_INK_DARK_BG
+    except Exception as e:
+        _note_err("_toast_ink_set", e)
+        return _TOAST_INK_DARK_BG
+
+
+def _foot_ink_for(base_fill, hot_fill, bg_rgb, hot):
+    """底栏半透明胶囊在常态 / 悬停态下的字色：先合成真实底色，再按亮度取字色。"""
+    bg = _blend_rgba(base_fill, bg_rgb)
+    if hot:
+        bg = _blend_rgba(hot_fill, bg)
+        return _ink_on_bg(bg)
+    return _ink_on_bg_soft(bg)
+
+
 P_FOOT_GH_TXT, P_FOOT_UPD_TXT = "GitHub", "检测更新"
 P_FOOT_GH_NAME, P_FOOT_UPD_NAME = "gh_btn", "upd_btn"
 
@@ -4244,28 +4409,52 @@ def _norm_rgb(v, dflt):
         return dflt
 
 
-def _theme_tokens(mode=None, custom=None):
-    """取一套主题 token。
+def _theme_custom_clean(d):
+    """归一化自定义配色：只保留「弹窗底色」，且必须是真正的自定义值。
 
-    没给自定义底色就原样返回深/浅两套定稿值；给了就以自定义面板底的亮度
-    就近套用某一套的「墨色/描边/高光/阴影」阶梯，只替换底色与不透明度——
-    用户只挑底色，其余档位仍由这套阶梯保证可读性。
+    beta 早期取色窗把 panel / panel_a 一起写进了 theme_custom，settings.json 里
+    因此留下 panel=深色 的脏数据；旧 _theme_tokens 用 panel 亮度反推深浅色阶，
+    脏数据会让面板永久钉死深色：胶囊选中态已切浅色、面板底却还是深色，点「确认」
+    还会把脏 panel 再写回一次（这正是「恢复主题默认能切浅、点确认又变深」的成因）。
+    这里彻底丢弃 panel / panel_a —— 面板底永远跟随 theme 的深/浅两套定稿。
+    """
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    toast = d.get("toast")
+    if toast is not None and len(list(toast)) >= 3:
+        rgb = _norm_rgb(toast, None)
+        if rgb is not None:
+            ta = d.get("toast_a")
+            try:
+                ta = max(0, min(255, int(ta)))
+            except Exception:
+                ta = None
+            out["toast"] = [int(v) for v in rgb]
+            if ta is not None:
+                out["toast_a"] = int(ta)
+    return out
+
+
+def _theme_tokens(mode=None, custom=None):
+    """取一套主题 token：色阶只由 mode（深/浅）决定，custom 只覆盖「弹窗底色」。
+
+    旧实现以 custom["panel"] 的亮度选色阶（_lum(base) > 0.5 才用浅色），只要
+    theme_custom 里残留深色 panel，切浅色就永远不生效。现在面板底 = 主题定稿值，
+    custom 只允许改 toast / toast_a 这一条弹窗支线。
     """
     d = custom or {}
-    panel = d.get("panel")
-    if not panel or len(list(panel)) < 3:
-        return dict(_THEME_LIGHT if (mode or THEME_DARK) == THEME_LIGHT else _THEME_DARK)
-    base = _norm_rgb(panel, (20, 20, 22))
-    tk = dict(_THEME_LIGHT if _lum(base) > 0.5 else _THEME_DARK)
-    tk["panel"] = base
+    tk = dict(_THEME_LIGHT if (mode or THEME_DARK) == THEME_LIGHT else _THEME_DARK)
+    base = tk["panel"]
     toast = d.get("toast")
-    tk["toast"] = _norm_rgb(toast, base) if toast and len(list(toast)) >= 3 else base
-    for k in ("panel_a", "toast_a"):
-        if d.get(k) is not None:
-            try:
-                tk[k] = max(0, min(255, int(d.get(k))))
-            except Exception:
-                pass
+    if toast is not None and len(list(toast)) >= 3:
+        tk["toast"] = _norm_rgb(toast, base)
+    ta = d.get("toast_a")
+    if ta is not None:
+        try:
+            tk["toast_a"] = max(0, min(255, int(ta)))
+        except Exception:
+            pass
     return tk
 
 
@@ -4310,6 +4499,11 @@ def _clear_theme_caches():
             _c.clear()
         except Exception as e:
             _note_err("_clear_theme_caches", e)
+    try:
+        # 面板玻璃底尺寸登记随缓存一起作废；重建时 _render_toast_bg_solid 会重新登记
+        _PANEL_TOAST_KEYS.clear()
+    except Exception as e:
+        _note_err("_clear_theme_caches.panel_keys", e)
 
 
 def apply_theme(mode=None, custom=None, rebuild=None):
@@ -4317,7 +4511,9 @@ def apply_theme(mode=None, custom=None, rebuild=None):
     if mode in (THEME_DARK, THEME_LIGHT):
         _THEME_STATE[0] = mode
     if custom is not None:
-        _THEME_STATE[1] = dict(custom or {})
+        # 入口统一清洗：拒绝 panel / panel_a 这类会把面板底钉死在某个色阶的脏键，
+        # 保证「theme 决定色阶、custom 只决定弹窗底」这条不变式对所有调用方成立。
+        _THEME_STATE[1] = _theme_custom_clean(custom)
     tk = _theme_tokens(_THEME_STATE[0], _THEME_STATE[1])
     globals().update(_theme_globals_map(tk))
     _clear_theme_caches()
@@ -4343,7 +4539,16 @@ def _init_theme_from_settings():
     """启动时按设置里的主题恢复（任何异常都退回深色，绝不因主题把程序拖崩）。"""
     try:
         s = load_settings()
-        apply_theme(s.get("theme") or THEME_DARK, s.get("theme_custom") or {})
+        _raw = s.get("theme_custom") or {}
+        _clean = _theme_custom_clean(_raw)
+        apply_theme(s.get("theme") or THEME_DARK, _clean)
+        if _clean != (_raw if isinstance(_raw, dict) else {}):
+            # 老版本写进 theme_custom 的 panel / panel_a 属于脏数据，趁启动顺手清掉落盘，
+            # 否则下次启动又得在内存里洗一遍（显示虽然已修好，文件里仍留着误导性配置）。
+            try:
+                _patch_settings(theme_custom=_clean)
+            except Exception as e:
+                _note_err("_init_theme_from_settings.migrate", e)
     except Exception as e:
         _note_err("_init_theme_from_settings", e)
         apply_theme(THEME_DARK, {})
@@ -4367,6 +4572,18 @@ P_BTN2_FILL, P_BTN2_LINE, P_BTN2_INK = (255, 255, 255, 243), (255, 255, 255, 255
 P_BAR_TRACK = (255, 255, 255, 30)
 P_RGB_NAME = "rgb_btn"
 
+
+# R2：参与取色窗绘制的颜色常量（主题切换后这些值会变，整窗帧缓存须作废）
+_PICK_SIG_CONSTS = (
+    "P_CREAM", "P_C2", "P_C3", "P_C4", "P_LINE", "P_ACC", "P_ACC_DIM",
+    "P_ACC_INK", "P_SEG_TRACK", "P_SEG_ON", "P_FOOT_FILL", "P_FOOT_LINE",
+    "P_BTN2_FILL", "P_BTN2_LINE", "P_BTN2_INK", "P_BAR_TRACK",
+    "PANEL_SOLID", "PANEL_DARK_A",
+)
+# R2：拖动重绘节拍。单帧已降到 8~9ms（区块增量重绘），节拍再压到 0：
+# after(0) 只把「一帧」挂到最近的定时器周期，拖动中每秒几十个 Motion 事件
+# 由 self._pend 合并成一帧，不再额外叠加 8~16ms 排队等待。
+_DRAG_FRAME_MS = 0
 
 _PANEL_STATIC_CACHE = {}               # C2：面板静态层缓存 (round(s,4), theme, 文案指纹) → 层
 
@@ -4420,24 +4637,6 @@ def _panel_ink_w(s, bold, pt, text, ss=None):
     s = float(s) or 1.0
     bb = _text_ink(_font_ss(bold, pt, s, ss), text)
     return (bb[2] - bb[0]) / float(ss) / s
-
-
-def _panel_field_width():
-    """输入框宽度（逻辑像素）。
-
-    B 方案：用超采样字体量「88」与占位文案的真实墨迹宽再折回 1x，加左右内边距
-    与 2px 余量取整，保证框内文字在任何缩放下都装得下。
-    """
-    try:
-        ss = _panel_ss(1.0)
-        probe = _PIL_DRAW_PROBE()
-        w_num = probe.textlength("88", font=_font_ss(True, P_FONT["dur"], 1.0, ss)) / ss
-        w_ph = probe.textlength(_panel_placeholder(),
-                                font=_font_ss(False, P_FONT["ph"], 1.0, ss)) / ss
-        return int(round(max(w_num, w_ph) + 2 * P_FIELD_PAD + 2))
-    except Exception as e:
-        _note_err("_panel_field_width", e)
-        return 40
 
 
 def _panel_placeholder():
@@ -4740,7 +4939,9 @@ def _panel_static_layer(s, theme="dark"):
 
     # ── 静态形状：测试弹窗白胶囊 / 退出圆形按钮 / GitHub｜检测更新 合并胶囊 ──
     gx_, gy_, gw_, gh_ = L["ghost"]
-    rr(gx_, gy_, gw_, gh_, gh_ / 2.0, fill=P_FOOT_FILL, outline=P_FOOT_LINE, width=1.0)
+    # 方案 B：测试弹窗胶囊固定纯白 #FFFFFF，浅色主题下同样为纯白（不随主题反色）
+    rr(gx_, gy_, gw_, gh_, gh_ / 2.0, fill=(255, 255, 255, 255),
+       outline=(0, 0, 0, 26), width=1.0)
     qx_, qy_, qw_, qh_ = L["primary"]
     rr(qx_, qy_, qw_, qh_, qw_ / 2.0, fill=P_ACC)
     # 退出按钮 = 关机（电源）符号：顶部留缺口的圆环 + 一根竖线，与 tray 里的 power 图标同源比例
@@ -4786,7 +4987,7 @@ def _panel_static_layer(s, theme="dark"):
         (P_M, P_Y_ROW3, "托盘图标", ft_row, P_CREAM, "lm"),
         (P_M, P_Y_ROW4, "开机自启", ft_row, P_CREAM, "lm"),
         (gx_ + gw_ / 2.0, gy_ + gh_ / 2.0, "发送一条测试弹窗",
-         ft_ghost, P_FOOT_INK, "mm"),
+         ft_ghost, (26, 26, 28, 255), "mm"),
         (mx3_, my3_, P_MARK_CHAR, ft_mark, P_MARK_COLOR, "lt"),
     ]
     for x, y, t, ft, c, a in items:
@@ -4818,6 +5019,16 @@ SW_K_TRACK = 200.0             # 轨道填充弹簧刚度
 SW_ZETA_TRACK = 0.90            # 轨道填充阻尼比（几乎无回弹）
 SW_SUB = 8                      # 每帧积分子步
 SW_FPS_MS = 8                   # 动效帧间隔（beta6：帧数翻倍，16ms → 8ms）
+SW_PRESS = 0.96                 # 方案 B：按下缩到 96%，松开回 1.0
+# 按压回弹专用弹簧：开关旋钮继续用 SW_K/SW_ZETA（较软的果冻节奏），按压要干脆，
+# 单独给一组更硬的参数，不动开关那套观感。
+#   ω0 = √PRESS_K ≈ 49 rad/s，ζ = 0.65 → 过冲已达阻尼上限（峰值 1.002，约 5% 按压深度），
+#   实测按下最低点 0.9675、松手最高点 1.0020、按下到完全回稳 130ms（8ms 帧，5 次复测一致）。
+PRESS_K = 2400.0                # 按压弹簧刚度
+PRESS_ZETA = 0.65               # 按压阻尼比（过冲可见、不振荡）
+PRESS_SETTLE_TOL = 0.0025       # 回稳判据：与目标值差 ≤0.25%（亚像素）
+PRESS_SETTLE_VEL = 0.05         # 回稳判据：速度 ≤0.05 /s
+SW_PRESS_MS = 40                # 按下到落动作之间留给回弹的时间（原 130ms 太黏）
 SW_STRETCH_MAX = 13.0           # 旋钮横向最大拉伸量（逻辑像素）
 SW_TAIL_MAX = 11.0              # 果冻尾巴最大长度（逻辑像素）
 SW_HOLD_STRETCH = 0.10          # 生效等待期保持的长胶囊拉伸比例
@@ -5050,8 +5261,11 @@ def _panel_render_controls(s, st):
     try:
         _tkc = _theme_tokens(st.get("theme") or THEME_DARK, get_theme_custom())
         _tcol = tuple(int(v) for v in (_tkc.get("toast") or _tkc["panel"])[:3])
+        # beta12：面板底色 —— 底栏半透明胶囊的悬停字色要靠它合成真实底色
+        _pbg = tuple(int(v) for v in (_tkc.get("panel") or (20, 20, 22))[:3])
     except Exception:
         _tcol = (20, 20, 22)
+        _pbg = (20, 20, 22)
     _kd = _rh - 8.0
     _kx, _ky = _rx + 4.0, _ry + (_rh - _kd) / 2.0
     rr(_kx, _ky, _kd, _kd, _kd / 2.0, fill=_tcol + (255,),
@@ -5070,17 +5284,24 @@ def _panel_render_controls(s, st):
 
     # ── v0.3.5beta5：底栏「发送一条测试弹窗」胶囊与关机圆钮的悬停高亮 ──
     #   这两枚的形状与文字都画在静态层，动态层只叠一层半透明高光；
-    #   胶囊文字会被高光压灰，所以悬停时在动态层再补画一遍亮色字。
+    #   胶囊文字会被高光压灰，所以悬停时在动态层再补画一遍字。
+    #   beta12：这枚胶囊是恒定纯白（不随主题反色），悬停高光也是白的，
+    #   原来照抄 P_FOOT_INK_HOT 画亮字 → 白底白字看不见。改为按悬停后
+    #   的真实底色亮度取字色：白底必然落到深墨 (26,26,28)，与静态层一致。
     _gx, _gy, _gw, _gh = L["ghost"]
     if hov == "ghost":
         _htw, _hth = max(1, px(_gw)), max(1, px(_gh))
         _hlg = Image.new("RGBA", (_htw, _hth), (0, 0, 0, 0))
+        # 白胶囊叠白高光等于没变化，悬停反馈改由一圈淡墨描边承担（只加边框，不压字）
         ImageDraw.Draw(_hlg).rounded_rectangle(
             [0, 0, _htw - 1, _hth - 1], radius=max(1, px(_gh / 2.0)),
-            fill=P_FOOT_FILL_HOT, outline=P_FOOT_LINE_HOT, width=max(1, px(1.0)))
+            fill=(255, 255, 255, 46), outline=(26, 26, 28, 64),
+            width=max(1, px(1.2)))
         lay.alpha_composite(_hlg, (px(_gx), px(_gy)))
+        # 白胶囊（纯白填充）叠高光后仍是白底 → 字色自适应必取深墨
+        _g_ink = _ink_on_bg(_blend_rgba(P_FOOT_FILL_HOT, (255, 255, 255)))
         T(_gx + _gw / 2.0, _gy + _gh / 2.0, "发送一条测试弹窗",
-          F(False, P_FONT["btn"]), P_FOOT_INK_HOT, "mm")
+          F(False, P_FONT["btn"]), _g_ink, "mm")
     _qx5, _qy5, _qw5, _qh5 = L["primary"]
     if hov == "primary":
         _htw, _hth = max(1, px(_qw5)), max(1, px(_qh5))
@@ -5106,8 +5327,11 @@ def _panel_render_controls(s, st):
             _hd.rounded_rectangle([0, 0, _tw - 1, _th - 1],
                                   radius=max(1, px(P_FOOT_R)), fill=P_FOOT_FILL_HOT)
             lay.alpha_composite(_hl, (px(_bx), px(_by)))
-        T(_bx + _bw / 2.0, _by + _bh / 2.0 + 0.4, _txt, ft_foot,
-          P_FOOT_INK_HOT if _hot else P_FOOT_INK, "mm")
+        # beta12：半透明胶囊的悬停字色同样走亮度自适应 —— 深色主题是暗底配亮字，
+        # 浅色主题（胶囊是极淡的白填充）会落到深墨字，不再出现「白底浅字」。
+        # 常态也一起自适应，否则切到浅色主题时常态就已经看不清了。
+        _b_ink = _foot_ink_for(P_FOOT_FILL, P_FOOT_FILL_HOT, _pbg, _hot)
+        T(_bx + _bw / 2.0, _by + _bh / 2.0 + 0.4, _txt, ft_foot, _b_ink, "mm")
 
     # ── 气泡层（悬停行标签满 100ms 后显示；v0.3.5-beta2 只剩「微信自动登录」行）──
     if st.get("label_hover"):
@@ -5264,11 +5488,17 @@ def ver_plain():
 
 
 def _fetch_remote_version(timeout=6.0):
-    """读仓库根 version.json → (完整 info dict, 失败原因)；多源依次回退，全败返回 ({}, 原因)。"""
+    """读仓库根 version.json → (完整 info dict, 失败原因)；多源依次回退，全败返回 ({}, 原因)。
+
+    源顺序见 UPDATE_VER_URLS：Gitee raw 优先，连不上/超时/内容不合法才回退 GitHub
+    contents API。两处 version.json 同源同结构，除 GitHub 那层 base64 外解析完全复用。
+    """
     import base64
     last = "未知错误"
+    tried = []
     agent = "WeChatNotifier/" + ver_plain()
     for url in UPDATE_VER_URLS:
+        _host = url.split("/")[2]
         try:
             raw = winhttp_get.http_get(
                 url,
@@ -5276,6 +5506,8 @@ def _fetch_remote_version(timeout=6.0):
                 timeout=timeout,
                 agent=agent,
             ).decode("utf-8", "replace")
+            # GitHub contents API 把文件内容 base64 包在 {"content": ...} 里；Gitee raw
+            # 直接就是 JSON 原文，无需解码，两源在这里分叉一次，之后完全同一条解析链。
             if "api.github.com" in url:
                 b64 = (json.loads(raw) or {}).get("content") or ""
                 raw = base64.b64decode(b64).decode("utf-8", "replace")
@@ -5286,10 +5518,13 @@ def _fetch_remote_version(timeout=6.0):
             if _ver_tuple(ver) != (0, 0, 0):
                 info["version"] = ver
                 return info, ""
-            last = "version.json 缺少 version 字段"
+            last = "%s 的 version.json 缺少 version 字段" % _host
         except Exception as e:
-            last = "%s 连接失败" % url.split("/")[2]
+            tried.append(_host)
+            last = "%s 连接失败" % _host
             _note_err("_fetch_remote_version", e)
+    if tried:
+        last = "Gitee / GitHub 均连接失败（%s）" % "、".join(tried)
     return {}, last
 
 
@@ -5522,6 +5757,33 @@ def _open_url(url):
         return True
     except Exception as e:
         _note_err("_open_url.cmd", e)
+        return False
+
+
+def _open_dir(path):
+    """用资源管理器打开目录（只定位路径，不校验目录里还有没有安装包）。
+
+    v0.3.6beta2 起：「无法开始安装」弹窗的「打开安装包路径」按钮用。目录已被清理
+    时退回上一级，至少让用户落在同一父目录里，而不是点了一点反应都没有。
+    """
+    try:
+        p = os.path.abspath(str(path))
+    except Exception:
+        p = str(path)
+    if not os.path.isdir(p):
+        p = os.path.dirname(p) or p
+    try:
+        os.startfile(p)
+        log("[更新] 已打开安装包目录：%s" % p)
+        return True
+    except Exception as e:
+        _note_err("_open_dir.startfile", e)
+    try:
+        subprocess.Popen(["explorer.exe", p], creationflags=0x08000000)
+        log("[更新] 已打开安装包目录（explorer）：%s" % p)
+        return True
+    except Exception as e:
+        _note_err("_open_dir.explorer", e)
         return False
 
 
@@ -5770,6 +6032,7 @@ class _UpdateDialog(object):
                 except Exception as e:
                     _note_err("_UpdateDialog.preview", e)
                 return
+            self._press_base = img
             self._toast = _LayeredToast(root, img, gx - Pc, gy - Pc,
                                         const_alpha=255,
                                         fade=_scale_px(GLASS_FADE, s),
@@ -5851,17 +6114,27 @@ class _UpdateDialog(object):
         if self._hit_close(e.x, e.y):
             self.close()
             return
-        for x0, y0, x1, y1, act in self._rects:
+        for _idx, (x0, y0, x1, y1, act) in enumerate(self._rects):
             if x0 <= e.x <= x1 and y0 <= e.y <= y1:
-                self.close()
+                # 方案 B：先播按压回弹，再落动作；窗口一关动效就看不见，所以动作延后
+                self._press_obj().down("btn" + str(_idx))
+
+                def _go(_a=act):
+                    try:
+                        if callable(_a):
+                            _a()
+                        elif _a:
+                            _open_url(_a)
+                    except Exception as ex:
+                        _note_err("_UpdateDialog.action", ex)
                 try:
-                    if callable(act):
-                        act()
-                    elif act:
-                        _open_url(act)
-                except Exception as ex:
-                    _note_err("_UpdateDialog.action", ex)
+                    self.root.after(SW_PRESS_MS, lambda: (self.close(), _go()))
+                except Exception:
+                    self.close()
+                    _go()
                 return
+        # 方案 B：非按钮区按下 = 抓整窗拖动，整窗也给一次按压反馈
+        self._press_obj().down("win")
         # beta9：非按钮区按下不再直接关闭，改为可拖动整窗
         # beta10：失焦关闭已取消，关闭动作只由右上角按钮 / Esc / 点击按钮 / 自动到期承担
         try:
@@ -5892,6 +6165,36 @@ class _UpdateDialog(object):
     def _on_release(self, e):
         self._drag_from = None
         self._drag_origin = None
+        _p = getattr(self, "_press", None)
+        if _p is not None:
+            for _k in list(_p.items.keys()):
+                _p.up(_k)
+
+    # ── 方案 B：按压回弹（整窗 + 每个文字按钮）──
+    def _press_obj(self):
+        p = getattr(self, "_press", None)
+        if p is None:
+            p = _PressSpring(self.root, self._press_frame)
+            self._press = p
+        return p
+
+    def _press_frame(self):
+        base = getattr(self, "_press_base", None)
+        toast = getattr(self, "_toast", None)
+        if base is None or toast is None:
+            return
+        p = self._press_obj()
+        items = []
+        sc_win = p.scale("win")
+        if abs(sc_win - 1.0) >= 0.002:
+            items.append((0, 0, base.size[0], base.size[1], sc_win))
+        for i in range(len(self._rects)):
+            sc = p.scale("btn" + str(i))
+            if abs(sc - 1.0) < 0.002:
+                continue
+            x0, y0, x1, y1, _a = self._rects[i]
+            items.append((x0, y0, x1, y1, sc))
+        _layer_set_image(toast, _press_img(base, items) if items else base)
 
     def close(self):
         try:
@@ -5912,16 +6215,67 @@ class _UpdateDialog(object):
 #  隐藏 root 上会阻塞主循环、对话框不可见。这里沿用 _LayeredToast 分层窗口自绘，
 #  与其它卡片共用同一套玻璃底、圆角与命中链路。
 _PICK_W = 428.0          # 逻辑宽：与检测更新卡同宽，视觉同一列
-_PICK_H = 376.0          # 逻辑高：标题 + 色域块 148 + 颜色码框 32 + 按钮行 36
+# beta12：HEX 输入框只收这 16 个字符，其余（含空格、标点、中文）一律丢弃不显示
+_HEX_DIGITS = "0123456789ABCDEF"
+# beta13：HEX 行与透明度行合并成一行，高度比 beta12 少掉被废弃的一行（32）与其中 8 的留白
+_PICK_H = 396.0          # 逻辑高：标题 + 色域块 150 + Alpha 条 14 + HEX/透明度同行 32 + 按钮行 36
 _PICK_M = 26.0           # 左右内边距（与面板 P_M 一致）
 _PICK_SV_Y = 94.0        # 色域块顶
 _PICK_SV_H = 150.0       # 色域块高
 _PICK_STRIP_W = 14.0     # 彩虹条宽
 _PICK_GAP = 10.0         # 色域块与彩虹条间距
-_PICK_HEX_Y = 260.0      # 颜色码输入框顶
+_PICK_HEX_Y = 284.0      # 颜色码输入框顶（与透明度同行，共用同一条顶边/基线）
 _PICK_HEX_H = 32.0
-_PICK_HEX_W = 152.0
+# beta13：透明度不再是独立一行 —— 与 HEX 胶囊同顶、同高（垂直基线对齐），
+#         横向改为「HEX 胶囊在左，透明度标签+胶囊+% 靠右贴齐内容右缘」。
+_PICK_OPROW_Y = 284.0    # 透明度行顶（= HEX 胶囊顶，同一行）
+_PICK_OPROW_H = 32.0
 _PICK_R = 10.0           # 圆角（与卡片按钮同档）
+_PICK_ALPHA_Y = 254.0          # 方案 B：S/V 色域块下方同宽 Alpha 横条
+_PICK_ALPHA_H = 14.0
+_PICK_TEST_KEY = u"测试弹窗"    # 左下角测试弹窗按钮的弹簧 key
+
+
+def _sv_round_px(k):
+    """色域块圆角半径（绘制层物理像素）。色域位图绘制与取样圈视觉约束共用这一处取值。"""
+    return _PICK_R * k
+
+
+def _clamp_rrect(cx, cy, x0, y0, x1, y1, rb):
+    """把「圆心」钳制在圆角矩形的真实边界内（不做任何内缩），返回 (cx, cy)。
+
+    只用于取样圈的视觉约束：不改变 s/v 与透明度取值，只决定圆点画在哪里。
+    beta15 口径更正：约束对象是圆心而不是整个圆点 —— 圆心允许贴到边界（含圆角弧线），
+    圆点一半可以压出可视边界。因此四边一律不内缩，四角只在圆角半径 rb 内沿弧收圆心；
+    rb <= 0 时退化为纯矩形夹取。
+    """
+    _w, _h = float(x1) - float(x0), float(y1) - float(y0)
+    if _w < 0.0 or _h < 0.0:
+        return (float(x0) + float(x1)) / 2.0, (float(y0) + float(y1)) / 2.0
+    cx = max(float(x0), min(float(x1), float(cx)))
+    cy = max(float(y0), min(float(y1), float(cy)))
+    rb = float(rb)
+    if rb <= 0.0:
+        return cx, cy
+    # 半径不可能大于半边短边，否则四角圆心会互相穿插
+    rb = min(rb, _w / 2.0, _h / 2.0)
+    if rb <= 0.0:
+        return cx, cy
+    for _ox, _oy, _sx, _sy in ((x0 + rb, y0 + rb, -1.0, -1.0),
+                               (x1 - rb, y0 + rb, 1.0, -1.0),
+                               (x0 + rb, y1 - rb, -1.0, 1.0),
+                               (x1 - rb, y1 - rb, 1.0, 1.0)):
+        # 只有落在「角区」（与圆心同一象限）且出弧的点才需要收弧
+        if ((cx < _ox) if _sx < 0 else (cx > _ox)):
+            if ((cy < _oy) if _sy < 0 else (cy > _oy)):
+                _dx, _dy = cx - _ox, cy - _oy
+                _d = math.hypot(_dx, _dy)
+                if _d > rb:
+                    if _d <= 1e-9:
+                        _dx, _dy, _d = _sx * rb, _sy * rb, rb
+                    cx = _ox + _dx / _d * rb
+                    cy = _oy + _dy / _d * rb
+    return cx, cy
 
 
 def _pick_sv_img(w_px, h_px, r_px, hue):
@@ -5938,8 +6292,12 @@ def _pick_sv_img(w_px, h_px, r_px, hue):
                  for i in range(w_px)])
     img = Image.composite(white, base, col.resize((w_px, h_px)))
     black = Image.new("RGB", (w_px, h_px), (0, 0, 0))
+    # beta13：Y 轴方向修正。mask 值 = 「黑色盖上去的强度」，必须与 _set_sv 的
+    #   v = 1 - y/h 严格同向：顶端 0（最亮，V=100）→ 底端 255（全黑，V=0）。
+    #   原实现写的是 255→0，等于把色板上下翻了个个儿：画面顶端是黑的，而点击换算
+    #   却认为顶端是 V=100，于是取到的颜色和眼睛看到的正好上下颠倒。
     row = Image.new("L", (1, h_px))
-    row.putdata([int(round(255 * (1.0 - j / float(max(1, h_px - 1)))))
+    row.putdata([int(round(255 * j / float(max(1, h_px - 1))))
                  for j in range(h_px)])
     img = Image.composite(black, img, row.resize((w_px, h_px)))
     img = img.convert("RGBA")
@@ -5969,6 +6327,197 @@ def _pick_hue_img(w_px, h_px, r_px):
     return img
 
 
+# ── 方案 B：按压回弹 —— 位图 transform 与二阶弹簧 ───────────────────────
+_PRESS_KEYS = ("ghost", "primary", "gh_btn", "upd_btn")
+
+
+def _press_img(img, items):
+    """把若干矩形按给定缩放做「中心 transform」后贴回原位。
+
+    items: [(x0, y0, x1, y1, scale)]，物理像素，坐标相对 img 左上角。
+    只改图形，不动布局：窗口尺寸、命中区、内边距、文字排布一律不变，
+    缩放后四周用区域外沿的底色补平，避免透出底层。
+    """
+    if not items:
+        return img
+    from PIL import Image, ImageDraw
+    out = img.copy()
+    for x0, y0, x1, y1, sc in items:
+        if sc is None or abs(float(sc) - 1.0) < 0.002:
+            continue
+        pad = 2
+        bx0 = max(0, int(x0) - pad)
+        by0 = max(0, int(y0) - pad)
+        bx1 = min(out.size[0], int(x1) + pad)
+        by1 = min(out.size[1], int(y1) + pad)
+        if bx1 - bx0 < 4 or by1 - by0 < 4:
+            continue
+        reg = out.crop((bx0, by0, bx1, by1))
+        dw, dh = reg.size
+        nw = max(1, int(round(dw * float(sc))))
+        nh = max(1, int(round(dh * float(sc))))
+        col = out.getpixel((max(0, bx0 - 3), max(0, by0 - 3)))
+        ImageDraw.Draw(out).rectangle([bx0, by0, bx1 - 1, by1 - 1], fill=col)
+        out.paste(reg.resize((nw, nh), Image.LANCZOS),
+                  (int(round((bx0 + bx1 - nw) / 2.0)),
+                   int(round((by0 + by1 - nh) / 2.0))))
+    return out
+
+
+class _PressSpring(object):
+    """一组按压缩放弹簧：按下目标 0.96，松开回 1.0。
+
+    k = PRESS_K(2400)、zeta = PRESS_ZETA(0.65)，与项目里开关旋钮共用 _sw_step 积分器，
+    但用更硬的一套参数：omega0 约 49，按下到完全回稳 ~131ms，峰值 1.002（短促可见）。
+    8ms 一帧只驱动重绘，不碰任何宽高与布局，命中区始终按静止几何判定。
+    """
+
+    def __init__(self, root, on_frame):
+        self.root = root
+        self.on_frame = on_frame
+        self.items = {}
+        self._h = None
+        self._t = None
+        # beta17：回稳订阅表。每项 = [回调]，由 on_settle() 登记；弹簧把整组
+        #   就走完（abs(x-target)<=PRESS_SETTLE_TOL 且 abs(v)<=PRESS_SETTLE_VEL）
+        #   的那一帧统一回调，用作「动效播完」的真值信号（取色窗关窗就靠它）。
+        self._settle = []
+
+    def _get(self, key):
+        it = self.items.get(key)
+        if it is None:
+            it = [1.0, 0.0, 1.0]
+            self.items[key] = it
+        return it
+
+    def down(self, key):
+        self._get(key)[2] = SW_PRESS
+        self._wake()
+
+    def up(self, key):
+        self._get(key)[2] = 1.0
+        self._wake()
+
+    def scale(self, key):
+        it = self.items.get(key)
+        return 1.0 if it is None else float(it[0])
+
+    def active(self):
+        for it in self.items.values():
+            if abs(it[0] - it[2]) > PRESS_SETTLE_TOL or abs(it[1]) > PRESS_SETTLE_VEL:
+                return True
+        return False
+
+    def on_settle(self, cb):
+        """登记「整组弹簧回稳」回调，返回句柄（供 cancel_settle 撤销）。"""
+        h = [cb]
+        self._settle.append(h)
+        return h
+
+    def cancel_settle(self, h):
+        try:
+            self._settle.remove(h)
+        except Exception:
+            pass
+
+    def _fire_settle(self):
+        """在回稳的那一帧回调订阅者（帧回调内触发，不用任何 sleep）。"""
+        if not self._settle:
+            return
+        _cbs = list(self._settle)
+        self._settle = []
+        for h in _cbs:
+            try:
+                h[0]()
+            except Exception as ex:
+                _note_err("_PressSpring.settle", ex)
+
+    def stop(self):
+        """停掉帧循环并清空状态（窗口已关时调用，避免 after 空转）。"""
+        if self._h is not None:
+            try:
+                self.root.after_cancel(self._h)
+            except Exception:
+                pass
+            self._h = None
+        self.items = {}
+        self._settle = []
+
+    def _wake(self):
+        if self._h is None:
+            self._frame()
+
+    def _frame(self):
+        self._h = None
+        busy = False
+        # 用真实帧间隔积分：重绘耗时超过 8ms 时，动画时长与回弹幅度仍然对得上
+        _now = time.perf_counter()
+        _dt = (_now - self._t) if self._t is not None else SW_FPS_MS / 1000.0
+        self._t = _now
+        _dt = max(0.002, min(0.050, _dt))
+        for it in self.items.values():
+            if abs(it[0] - it[2]) <= PRESS_SETTLE_TOL and abs(it[1]) <= PRESS_SETTLE_VEL:
+                it[0] = it[2]
+                it[1] = 0.0
+                continue
+            it[0], it[1] = _sw_step(it[0], it[1], it[2], PRESS_K, PRESS_ZETA, _dt)
+            busy = True
+        try:
+            self.on_frame()
+        except Exception as ex:
+            _note_err("_PressSpring.frame", ex)
+            busy = False
+        if busy:
+            try:
+                self._h = self.root.after(SW_FPS_MS, self._frame)
+            except Exception:
+                self._h = None
+                # beta17：排不进下一帧（窗口销毁等）就不再等，立刻交给订阅者兜底，
+                #   否则「等回稳再关窗」会永远等不到。
+                self._fire_settle()
+        else:
+            # beta17：整组弹簧回稳的这一帧，才是「动效播完」的真值时刻。
+            self._fire_settle()
+
+
+def _pick_alpha_img(w, h, r, rgb):
+    """透明度横条底图（beta13）：棋盘格底 + 当前色按水平方向 alpha 线性递增。
+
+    左端 alpha=0（只剩棋盘格，全透）、右端 alpha=255（纯当前色，不透明），
+    中间按 x 线性过渡；整条圆角裁切 + 1px 描边。这样「当前色有多透」直接看得见，
+    不再用「底色→当前色」的假渐变。
+    """
+    from PIL import Image, ImageDraw
+    w, h = max(1, int(w)), max(1, int(h))
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    _cell = max(3, int(round(h / 3.0)))
+    for _yy in range(0, h, _cell):
+        for _xx in range(0, w, _cell):
+            _on = (((_xx // _cell) + (_yy // _cell)) % 2) == 0
+            d.rectangle([_xx, _yy, _xx + _cell - 1, _yy + _cell - 1],
+                        fill=(238, 238, 240, 255) if _on else (198, 198, 204, 255))
+    _r, _g, _b = [max(0, min(255, int(v))) for v in rgb[:3]]
+    # R2：渐变改成「先拼一行像素、再纵向 NEAREST 拉伸」，与逐列画线逐像素等价
+    # （每列 alpha 都按 round(x/(w-1)*255) 取值），但把 w 次 line 调用（约 700 次，
+    # 实测占单帧 2~3ms）压成一次 frombytes + 一次 resize。
+    _den = float(max(1, w - 1))
+    _row = bytearray()
+    for x in range(w):
+        _row += bytes((_r, _g, _b, int(round((x / _den) * 255.0))))
+    ov = Image.frombytes("RGBA", (w, 1), bytes(_row)).resize((w, h), Image.NEAREST)
+    img.alpha_composite(ov)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1],
+                                           radius=max(1, int(r)), fill=255)
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask)
+    ImageDraw.Draw(out).rounded_rectangle([0, 0, w - 1, h - 1],
+                                          radius=max(1, int(r)),
+                                          outline=(255, 255, 255, 46), width=1)
+    return out
+
+
 class _ColorPickerDialog(object):
     """弹窗底色取色窗：S/V 色域块 + 彩虹色相条 + 颜色码直输 + 恢复主题默认。
 
@@ -5978,19 +6527,35 @@ class _ColorPickerDialog(object):
 
     _live = None
 
-    def __init__(self, root, on_apply=None, on_reset=None, init_rgb=(20, 20, 22)):
+    def __init__(self, root, on_apply=None, on_reset=None, init_rgb=(20, 20, 22),
+                 init_alpha=None):
         self.root = root
         self.on_apply = on_apply
         self.on_reset = on_reset
         self._toast = None
         self._rects = []
         self._drag = ""
+        # beta17：关窗去重闸门。True = 已进入关闭流程（或已关），此后重入的点击
+        #   一律直接返回，防止「回弹关窗」+ Esc/X 撞车时多关一次。
+        self._closing = False
+        # beta17：真正执行过销毁。与 _closing 分离——_closing 只表示「关窗已受理」
+        #   （回弹等待期就已经是 True），_closed 才是「已经拆完窗口」。
+        self._closed = False
         # beta9：空白区按住拖动整窗所需的起点与初始位置
         self._drag_from = None
         self._drag_origin = None
         self._pend = False
         self.editing = False
         self._hex_sel = False
+        # 方案 B：透明度 1~100 独立管理，与 HEX 校验互不干扰
+        self.op = 100
+        self._op_edit = False
+        self._op_buf = ""
+        self._press = None
+        self._frame1x = None        # R2：上一帧 1x 合成图（增量重绘的底）
+        self._frame_sig = None      # R2：上一帧对应的静态签名
+        self._mark_prev = {}        # R2：上一帧脏区（擦除旧指示器用）
+        self._alpha_cache = None
         self._sv_cache = None
         self._hue_img = None
         self.hex_txt = ""
@@ -6026,6 +6591,56 @@ class _ColorPickerDialog(object):
                                                          _rgb0[2] / 255.0)
             self.hex_txt = "%02X%02X%02X" % (_rgb0[0], _rgb0[1], _rgb0[2])
 
+            # beta12：默认配色快照 ——「恢复主题默认」只把预览拨回这里
+            self._def_rgb = tuple(_rgb0)
+            # beta14：透明度要区分两份快照，语义不能混
+            #   _init_*：打开取色窗时的现值（滑块起点 + 「确认」时的取整漂移保护）
+            #   _def_* ：主题默认值（「恢复主题默认」把预览拨回这里，外层随后清
+            #            theme_custom，弹窗就回到浅色/深色定稿 alpha）
+            try:
+                if init_alpha is None:
+                    _tk0 = _theme_tokens(get_theme(), {})
+                    _ai255 = int(_tk0.get("toast_a", 255))
+                else:
+                    _ai255 = int(init_alpha)
+            except Exception:
+                _ai255 = 255
+            try:
+                _ad255 = int(_theme_tokens(get_theme(), {}).get("toast_a", 255))
+            except Exception:
+                _ad255 = 255
+            self._init_a255 = max(0, min(255, _ai255))
+            self._def_a255 = max(0, min(255, _ad255))
+            self._init_op = max(0, min(100, int(round(self._init_a255 * 100.0 / 255.0))))
+            self._def_op = max(0, min(100, int(round(self._def_a255 * 100.0 / 255.0))))
+            self.op = int(self._init_op)
+
+            # C（beta12）排版：透明度胶囊收窄到「刚好装下 3 个字符」，再让
+            # 「HEX 胶囊」与「透明度 + 胶囊 + %」两段整体严格同宽、左起齐平、右端齐平。
+            # 全部先用物理像素量字，再换算回逻辑像素，避免 px() 反复取整后宽度对不上。
+            _md = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+            _f_sm, _f_bd = self._fonts[2], self._fonts[1]
+            _pad_op = max(4, int(round(6 * k)))       # 胶囊左右内边距各 6 逻辑像素
+            _gap_op = max(4, int(round(8 * k)))       # 标签 / 胶囊 / % 之间的间隙
+            self._op_cap_w = int(math.ceil(_md.textlength("100", font=_f_bd))) + 2 * _pad_op
+            self._op_lab_w = int(math.ceil(_md.textlength(u"\u900f\u660e\u5ea6", font=_f_sm)))
+            self._op_pct_w = int(math.ceil(_md.textlength("%", font=_f_sm)))
+            self._op_gap = _gap_op
+            # beta13：一行之内两段的宽度 —— 透明度段（标签+间隙+胶囊+间隙+%）整体靠右，
+            # HEX 胶囊仍在左、宽取与透明度段相同，保证同一行左右两端都贴合内容边距。
+            self._op_row_w = (self._op_lab_w + _gap_op + self._op_cap_w
+                              + _gap_op + self._op_pct_w)
+            # 注意：上面四个宽度都是「物理像素」（字体按 k 缩放后量出来的），
+            # 换算回逻辑像素必须除以 k（= s * ss），除以 s 会多算 ss 倍。
+            self._op_row_w_log = self._op_row_w / float(k)              # 透明度段宽（逻辑）
+            self._hex_w_log = self._op_row_w / float(k)                 # HEX 胶囊宽（逻辑）
+            # 内容右缘 = 窗口右缘 - 内边距（与色相条右边缘同一条线）
+            self._row_right = _PICK_W - _PICK_M
+            self._op_row_x0 = self._row_right - self._op_row_w_log
+            self._op_cap_x0 = self._op_row_x0 + (self._op_lab_w + _gap_op) / float(k)
+            self._op_cap_w_log = self._op_cap_w / float(k)
+            self._row_w = self._op_row_w
+
             sw = _PICK_W - 2 * _PICK_M - _PICK_STRIP_W - _PICK_GAP
             self._sv_rect = self._wrect(_PICK_M, _PICK_SV_Y,
                                         _PICK_M + sw, _PICK_SV_Y + _PICK_SV_H)
@@ -6033,9 +6648,20 @@ class _ColorPickerDialog(object):
                                            _PICK_SV_Y,
                                            _PICK_W - _PICK_M,
                                            _PICK_SV_Y + _PICK_SV_H)
+            # beta12：HEX 胶囊用两行共用宽度，命中区与绘制严格同一条几何
             self._hex_rect = self._wrect(_PICK_M, _PICK_HEX_Y,
-                                         _PICK_M + _PICK_HEX_W,
+                                         _PICK_M + self._hex_w_log,
                                          _PICK_HEX_Y + _PICK_HEX_H)
+            # 方案 B：Alpha 横条与透明度输入胶囊的命中区（窗口物理坐标）
+            self._alpha_rect = self._wrect(_PICK_M, _PICK_ALPHA_Y,
+                                           _PICK_M + sw,
+                                           _PICK_ALPHA_Y + _PICK_ALPHA_H)
+            # beta12：透明度胶囊宽按「刚好装 3 个字符」重算，命中区跟着缩窄；
+            # beta13：行位与 HEX 胶囊同一行（横向靠右），两者不再占两行。
+            self._op_rect = self._wrect(self._op_cap_x0, _PICK_OPROW_Y,
+                                        self._op_cap_x0 + self._op_cap_w_log,
+                                        _PICK_OPROW_Y + _PICK_OPROW_H)
+            self._press = _PressSpring(self.root, self._repaint)
 
             gx = max(0, (ctypes.windll.user32.GetSystemMetrics(0) - Wp) // 2)
             gy = max(0, int((ctypes.windll.user32.GetSystemMetrics(1) - Hp) * 0.34))
@@ -6063,6 +6689,13 @@ class _ColorPickerDialog(object):
             win.bind("<B1-Motion>", self._on_motion)
             win.bind("<ButtonRelease-1>", self._on_release)
             win.bind("<Key>", self._on_key)
+            # beta12：粘贴单独接管 —— _LayeredToast 是 overrideredirect + WS_EX_NOACTIVATE
+            # 的分层窗，Tk 的 <<Paste>> 虚事件到不了这里，直接读剪贴板走统一校验。
+            for _seq in ("<Control-v>", "<Control-V>", "<<Paste>>"):
+                try:
+                    win.bind(_seq, self._on_paste)
+                except Exception:
+                    pass
             # 单例：与检测更新卡 / 退出确认卡互斥，开新卡先关掉上一张
             try:
                 _prev = getattr(_UpdateDialog, "_live", None)
@@ -6080,10 +6713,9 @@ class _ColorPickerDialog(object):
                 _ColorPickerDialog._live = self
             except Exception as _e_live:
                 _note_err("_ColorPickerDialog._live", _e_live)
-            try:
-                win.focus_force()
-            except Exception:
-                pass
+            # beta12：取色窗要接键盘，先剥掉分层窗默认的 WS_EX_NOACTIVATE 再抢焦点
+            self._enable_keyboard()
+            win.after(60, self._grab_focus)
             win.bind("<Escape>", lambda e: self.close())
             # beta11：关闭胶囊悬停热态走 60ms 光标巡检（与主面板 / 检测更新卡同机制）
             win.after(80, self._hover_poll)
@@ -6101,11 +6733,25 @@ class _ColorPickerDialog(object):
 
     @staticmethod
     def _in(r, e):
+        """矩形命中：控件矩形本身就是命中范围（色域块按直角矩形整块可拾取）。
+
+        旧实现给色域块额外传圆角半径做四角二次排除，等于把圆角外侧那块空白
+        排除在取色范围之外；用户口径相反 —— 取色范围就是直角矩形，圆角只约束
+        取样圈的视觉位置（见 _clamp_rrect），不参与命中判定。
+        """
         return r[0] <= e.x <= r[2] and r[1] <= e.y <= r[3]
 
     def _hit_close(self, x, y):
         x0, y0, x1, y1 = self._close_hit
         return x0 <= x <= x1 and y0 <= y <= y1
+
+    def _is_fg(self):
+        """本窗（任一 surface）是否仍是前台窗。用于「点到窗外也算失焦提交」。"""
+        try:
+            _fg = int(_user32.GetForegroundWindow())
+        except Exception:
+            return True
+        return _fg in self._surface_hwnds()
 
     def _hover_poll(self):
         """60ms 巡检光标是否压在关闭胶囊上（与主面板 / 检测更新卡同一条路子）。"""
@@ -6125,6 +6771,14 @@ class _ColorPickerDialog(object):
                 self._repaint()
         except Exception as ex:
             _note_err("_ColorPickerDialog._hover_poll", ex)
+        # beta13：整窗失焦也算提交 —— 用户点去别的程序，透明度输入不能还挂着未落值
+        try:
+            if self._op_edit and not self._is_fg():
+                self._op_edit = False
+                self._commit_alpha()
+                self._repaint()
+        except Exception as ex:
+            _note_err("_ColorPickerDialog._hover_poll.blur", ex)
         try:
             self._toast.win.after(P_HOVER_POLL_MS, self._hover_poll)
         except Exception:
@@ -6136,6 +6790,139 @@ class _ColorPickerDialog(object):
                                          max(0.0, min(1.0, self.v)))
         return (int(round(_r * 255)), int(round(_g * 255)), int(round(_b * 255)))
 
+    # ── beta12：键盘可用性（A2 根因修复）──
+    def _surface_hwnds(self):
+        """取分层窗各 surface 的 hwnd 列表（外层 + 内层）。"""
+        out = []
+        t = self._toast
+        if t is None:
+            return out
+        for _tuple in (getattr(t, "_surfaces", None) or []):
+            try:
+                _h = getattr(_tuple[0], "value", _tuple[0])
+                if _h:
+                    out.append(int(_h))
+            except Exception:
+                continue
+        return out
+
+    def _enable_keyboard(self):
+        """让取色窗真正能接键盘。
+
+        根因：_LayeredToast 是按「纯展示窗」设计的，_attach 给外层与内层 hwnd 都打了
+        WS_EX_NOACTIVATE，系统在点击时根本不把键盘焦点交给它，Tk 的 <Key> 绑定永远
+        收不到事件 —— 这就是 HEX / 透明度两个输入框「点进去打不了字」的原因。
+        这里把该标志剥掉（按位取反保留 WS_EX_LAYERED 等其它位），再抢一次前台焦点。
+        """
+        self._strip_noactivate()
+        self._grab_focus()
+
+    def _strip_noactivate(self):
+        """剥掉 WS_EX_NOACTIVATE：Tk 在某些时机（deiconify / 重新贴图）会把它写回，
+        所以每次抢焦点前都重新剥一遍，成本极低。"""
+        for _hw in self._surface_hwnds():
+            try:
+                ex = int(_user32.GetWindowLongW(_hw, GWL_EXSTYLE))
+                if ex & WS_EX_NOACTIVATE:
+                    _user32.SetWindowLongW(_hw, GWL_EXSTYLE,
+                                           ctypes.c_long(ex & ~WS_EX_NOACTIVATE))
+            except Exception as e:
+                _note_err("_ColorPickerDialog._strip_noactivate", e)
+
+    def _grab_focus(self):
+        """把键盘焦点按到取色窗上；每次点击都补一次，防止焦点被其它窗抢回去。"""
+        win = self._toast.win if self._toast is not None else None
+        if win is None:
+            return
+        self._strip_noactivate()
+        try:
+            win.focus_force()
+        except Exception:
+            pass
+        _tgt = self._surface_hwnds()
+        if not _tgt:
+            return
+
+        def _isfg(hw):
+            try:
+                return int(_user32.GetForegroundWindow()) == int(hw)
+            except Exception:
+                return False
+
+        for _hw in _tgt:
+            try:
+                _user32.BringWindowToTop(_hw)
+                _user32.SetForegroundWindow(_hw)
+                _user32.SetFocus(_hw)
+                if _isfg(_hw):
+                    return
+            except Exception:
+                continue
+        # 后台进程直接 SetForegroundWindow 常被系统静默拦下（返回 0 也不报错）。
+        # 这时把前台窗口的输入队列挂到自己线程上再抢一次，是官方文档给出的可行路径。
+        try:
+            _fg = int(_user32.GetForegroundWindow())
+            if _fg and not any(_isfg(h) for h in _tgt):
+                _hw = _tgt[-1]
+                _tid_fg = _user32.GetWindowThreadProcessId(_fg, None)
+                _tid_me = _user32.GetWindowThreadProcessId(_hw, None)
+                if _tid_fg and _tid_me and _tid_fg != _tid_me:
+                    _user32.AttachThreadInput(_tid_fg, _tid_me, True)
+                    try:
+                        _user32.BringWindowToTop(_hw)
+                        _user32.SetForegroundWindow(_hw)
+                        _user32.SetFocus(_hw)
+                    finally:
+                        _user32.AttachThreadInput(_tid_fg, _tid_me, False)
+        except Exception as e:
+            _note_err("_ColorPickerDialog._grab_focus.attach", e)
+
+    # ── beta12：HEX 粘贴（规则 4：四个分支）──
+    def _paste_text(self):
+        """读剪贴板文本：先试取色窗，再试 root，尽量别因剪贴板持有者切换而失败。"""
+        for _owner in (self._toast.win if self._toast is not None else None, self.root):
+            if _owner is None:
+                continue
+            try:
+                t = _owner.clipboard_get()
+                if isinstance(t, str):
+                    return t
+            except Exception:
+                continue
+        return ""
+
+    def _on_paste(self, e=None):
+        """粘贴四分支：先过滤非法字符，再按「有没有 #」「有没有超 7 位」分别处理。"""
+        try:
+            if not self.editing:
+                self.editing = True
+                self._grab_focus()
+            raw = self._paste_text()
+            if not raw:
+                return "break"
+            keep = ""
+            for ch in raw:
+                if ch == "#" or ch.upper() in _HEX_DIGITS:
+                    keep += ch.upper()
+            has_hash = keep.startswith("#")
+            digits = keep.replace("#", "")
+            if has_hash and len(keep) > 7:
+                # 分支 2：以 # 开头且超过 7 个合法字符 → 截断到前 7 位（# + 6 位色值）
+                digits = digits[:6]
+            elif has_hash:
+                # 分支 1：以 # 开头且刚好 7 个（或不足）→ 完整放行，不截断多余位
+                digits = digits[:6]
+            else:
+                # 分支 3：不带 # → 取合法十六进制字符，最多 6 位，显示时由前缀补 #
+                digits = digits[:6]
+            self.hex_txt = digits
+            self._hex_sel = False
+            self._apply_hex()
+            self._repaint()
+        except Exception as ex:
+            _note_err("_ColorPickerDialog._on_paste", ex)
+        return "break"
+
     def _hex(self):
         return "%02X%02X%02X" % self._rgb()
 
@@ -6144,7 +6931,7 @@ class _ColorPickerDialog(object):
             self.hex_txt = self._hex()
 
     # ── 绘制 ──
-    def _paint(self):
+    def _paint(self, full=False):
         Image, ImageDraw = self._pil
         W, H, Wp, Hp, s, k, ss = self._geo
         f_title, f_body, f_small = self._fonts
@@ -6158,6 +6945,15 @@ class _ColorPickerDialog(object):
         m = px(_PICK_M)
         mx = W - 2 * m
         sv_w = _PICK_W - 2 * _PICK_M - _PICK_STRIP_W - _PICK_GAP
+        # ── 拖动帧增量重绘（R2）──
+        # 整窗超采样层每帧 LANCZOS 缩采样约 10ms，是单帧耗时的大头。拖动时真正在变的
+        # 只有取样圈 / 色相标记 / 透明度指示器 / 胶囊这几块，色域底图与色相条全程走位图
+        # 缓存不动，所以按区块 reduce+paste 回上一帧即可，无需整窗重采样。
+        # 首帧、配色或缩放变化、以及 full=True（按下 / 松开 / 悬停态切换）仍走整窗路径。
+        _dirty = {}
+
+        def mark(_k, _x0, _y0, _x1, _y1):
+            _dirty[_k] = (int(_x0), int(_y0), int(_x1), int(_y1))
         self._rects = []
 
         # beta11：标题右侧让出关闭胶囊的宽度，避免「修改弹窗颜色」与 X 贴到一起
@@ -6167,10 +6963,15 @@ class _ColorPickerDialog(object):
                fill=P_C3, anchor="lm")
 
         # 色域块（仅在色相变化时重建位图，拖 S/V 全程走缓存）
+        _sv_new = False
         _key = (px(sv_w), px(_PICK_SV_H), round(self.h, 5))
         if self._sv_cache is None or self._sv_cache[0] != _key:
             self._sv_cache = (_key, _pick_sv_img(px(sv_w), px(_PICK_SV_H),
-                                                 _PICK_R * k, self.h))
+                                                 _sv_round_px(k), self.h))
+            _sv_new = True
+        if _sv_new:
+            mark("sv", m, px(_PICK_SV_Y),
+                 m + px(sv_w), px(_PICK_SV_Y) + px(_PICK_SV_H))
         layer.alpha_composite(self._sv_cache[1], (m, px(_PICK_SV_Y)))
 
         if self._hue_img is None:
@@ -6180,14 +6981,25 @@ class _ColorPickerDialog(object):
         layer.alpha_composite(self._hue_img, (_sx0, px(_PICK_SV_Y)))
 
         # 色域块的取样圈（先黑后白双环，深浅底色上都看得见）
+        # 用户口径（beta15 更正）：取色命中就是直角矩形（整块可拾取）；圆角只约束这颗
+        #   圆点的「圆心」—— 圆心可贴到圆角矩形的真实边界（含圆角弧线），圆点一半允许
+        #   压出可视边界。这里只挪绘制位置，不动 self.s / self.v，取色值不受影响。
         _cw, _chh = px(sv_w) - 1, px(_PICK_SV_H) - 1
         _mxp = m + int(round(self.s * _cw))
         _myp = px(_PICK_SV_Y) + int(round((1.0 - self.v) * _chh))
         _rr = max(3, px(5.5))
+        _fcx, _fcy = _clamp_rrect(_mxp, _myp,
+                                  m, px(_PICK_SV_Y),
+                                  m + _cw, px(_PICK_SV_Y) + _chh,
+                                  _sv_round_px(k))
+        _mxp, _myp = int(round(_fcx)), int(round(_fcy))
         d.ellipse([_mxp - _rr, _myp - _rr, _mxp + _rr, _myp + _rr],
                   outline=(0, 0, 0, 150), width=max(1, px(2.6)))
         d.ellipse([_mxp - _rr, _myp - _rr, _mxp + _rr, _myp + _rr],
                   outline=(255, 255, 255, 245), width=max(1, px(1.6)))
+        _pad = max(2, px(4))
+        mark("ring", _mxp - _rr - _pad, _myp - _rr - _pad,
+             _mxp + _rr + _pad, _myp + _rr + _pad)
 
         # 彩虹条上的色相标记：上下两条短横线
         _sy0 = px(_PICK_SV_Y)
@@ -6198,19 +7010,97 @@ class _ColorPickerDialog(object):
             _yy = max(_sy0, min(_sy1, _sym + _dy))
             d.line([_sx0, _yy, _sx1, _yy], fill=(255, 255, 255, 235),
                    width=max(1, px(1.5)))
+        mark("hmark", _sx0 - max(2, px(2)), _sym - max(2, px(4)),
+             _sx1 + max(2, px(2)), _sym + max(2, px(4)))
 
-        # 颜色码输入框
+        # 方案 B：色域块底下同宽 Alpha 横条（左端底色 → 右端当前色），指示器随透明度走
+        _ay0 = px(_PICK_ALPHA_Y)
+        _ah = max(3, px(_PICK_ALPHA_H))
+        _a_new = False
+        _akey = (px(sv_w), _ah, self._rgb())
+        if self._alpha_cache is None or self._alpha_cache[0] != _akey:
+            self._alpha_cache = (_akey, _pick_alpha_img(_akey[0], _akey[1],
+                                                       _PICK_R * k, self._rgb()))
+            _a_new = True
+        if _a_new:
+            mark("abar", m, _ay0, m + px(sv_w), _ay0 + _ah)
+        layer.alpha_composite(self._alpha_cache[1], (m, _ay0))
+        # beta13：指示器由「竖条」改为「圆圈」——圆内直接显示当前色按当前 alpha
+        #   合成后的样子（底衬棋盘格，透明时可看穿），外圈双环描边保证深浅底都可见；
+        #   圆心 x 随 0~100% 水平移动、垂直严格居中，拖动即时联动。
+        _ap = max(0.0, min(1.0, self.op / 100.0))
+        _ai = m + int(round((px(sv_w) - 1) * _ap))
+        _cy = _ay0 + _ah / 2.0
+        _rr = max(4, int(round(_ah * 0.66)))
+        # 圆点直径刻意大于条高（胶囊式外挑，属于定稿造型）。
+        # beta15：与色域圈统一口径 —— 只约束「圆心」：圆心可贴到横条的真实边界
+        #   （两端是半径 _ah/2 的半圆），0% / 100% 时圆点一半允许压出条端。
+        _ai, _cy = _clamp_rrect(_ai, _cy,
+                                m, _ay0,
+                                m + px(sv_w) - 1, _ay0 + _ah,
+                                _ah / 2.0)
+        _sa = int(round(max(0, min(100, self.op)) * 255.0 / 100.0))
+        _d2 = max(1, _rr * 2 + 2)
+        _chip = Image.new("RGBA", (_d2, _d2), (0, 0, 0, 0))
+        _chd = ImageDraw.Draw(_chip)
+        _ck2 = max(2, px(3))
+        for _yy in range(0, _d2, _ck2):
+            for _xx in range(0, _d2, _ck2):
+                if ((_xx // _ck2) + (_yy // _ck2)) % 2 == 0:
+                    _chd.rectangle([_xx, _yy, _xx + _ck2 - 1, _yy + _ck2 - 1],
+                                   fill=(238, 238, 240, 255))
+                else:
+                    _chd.rectangle([_xx, _yy, _xx + _ck2 - 1, _yy + _ck2 - 1],
+                                   fill=(198, 198, 204, 255))
+        _chip.alpha_composite(Image.new("RGBA", (_d2, _d2), self._rgb() + (_sa,)))
+        _cmk = Image.new("L", (_d2, _d2), 0)
+        ImageDraw.Draw(_cmk).ellipse([0, 0, _d2 - 1, _d2 - 1], fill=255)
+        _chip.putalpha(_cmk)
+        _cxp = int(round(_ai)) - _d2 // 2
+        _cyp = int(round(_cy)) - _d2 // 2
+        layer.alpha_composite(_chip, (_cxp, _cyp))
+        _b1 = [float(_ai) - _rr, float(_cy) - _rr,
+               float(_ai) + _rr, float(_cy) + _rr]
+        d.ellipse(_b1, outline=(0, 0, 0, 165), width=max(1, px(2.6)))
+        _pad2 = max(2, px(4))
+        mark("achip", _cxp - _pad2, _cyp - _pad2,
+             _cxp + _d2 + _pad2, _cyp + _d2 + _pad2)
+        d.ellipse(_b1, outline=(255, 255, 255, 245), width=max(1, px(1.5)))
+
+        # 颜色码输入框（beta12：宽度与「透明度 + 胶囊 + %」整段严格同宽）
         _hx0, _hy0 = m, px(_PICK_HEX_Y)
-        _hw, _hh = px(_PICK_HEX_W), px(_PICK_HEX_H)
+        _hw = int(self._row_w)
+        _hh = px(_PICK_HEX_H)
+        mark("hexrow", _hx0 - max(2, px(2)), _hy0 - max(2, px(2)),
+             _hx0 + int(self._row_w) + max(2, px(2)), _hy0 + _hh + max(2, px(2)))
         d.rounded_rectangle([_hx0, _hy0, _hx0 + _hw - 1, _hy0 + _hh - 1],
                             radius=px(_PICK_R), fill=P_SEG_TRACK,
                             outline=P_ACC if self.editing else P_FOOT_LINE,
                             width=max(1, ss))
         _pc = max(4, px(9))
         _py = _hy0 + (_hh - _pc) // 2
-        d.rounded_rectangle([_hx0 + px(10), _py, _hx0 + px(10) + _pc - 1, _py + _pc - 1],
-                            radius=max(2, px(2.5)), fill=self._rgb() + (255,),
-                            outline=(255, 255, 255, 90), width=max(1, ss))
+        # beta12：预览色块改成「棋盘格底衬 + 当前色按透明度合成」，真透明一眼可见
+        _swx, _swy = _hx0 + px(10), _py
+        # beta13：透明度下探到 0 —— 0 时预览块应当只剩棋盘格（全透），不再兜底成 1
+        _sa = int(round(max(0, min(100, self.op)) * 255.0 / 100.0))
+        _ck = max(2, px(4))
+        _cb = Image.new("RGBA", (_pc, _pc), (0, 0, 0, 0))
+        _cd = ImageDraw.Draw(_cb)
+        _cd.rectangle([0, 0, _pc - 1, _pc - 1], fill=(238, 238, 240, 255))
+        for _yy in range(0, _pc, _ck):
+            for _xx in range(0, _pc, _ck):
+                if ((_xx // _ck) + (_yy // _ck)) % 2 == 1:
+                    _cd.rectangle([_xx, _yy, _xx + _ck - 1, _yy + _ck - 1],
+                                  fill=(198, 198, 204, 255))
+        _cb.alpha_composite(Image.new("RGBA", (_pc, _pc), self._rgb() + (_sa,)))
+        _mk = Image.new("L", (_pc, _pc), 0)
+        ImageDraw.Draw(_mk).rounded_rectangle([0, 0, _pc - 1, _pc - 1],
+                                              radius=max(2, px(2.5)), fill=255)
+        _cb.putalpha(_mk)
+        layer.alpha_composite(_cb, (_swx, _swy))
+        d.rounded_rectangle([_swx, _swy, _swx + _pc - 1, _swy + _pc - 1],
+                            radius=max(2, px(2.5)), outline=(255, 255, 255, 90),
+                            width=max(1, ss))
         _tx = _hx0 + px(10) + _pc + px(8)
         _txt = "#" + (self.hex_txt or "")
         # 未满 6 位时用暗色占位，提示还得接着敲
@@ -6220,32 +7110,101 @@ class _ColorPickerDialog(object):
             _caret = _tx + int(round(d.textlength(_txt, font=f_body))) + px(1.5)
             d.line([_caret, _hy0 + px(8), _caret, _hy0 + _hh - px(8)],
                    fill=P_ACC, width=max(1, px(1.4)))
-        # 输入框右侧提示
-        d.text((_hx0 + _hw + px(12), _hy0 + _hh / 2.0),
-               "6 位 HEX，不带 #", font=f_small, fill=P_C3, anchor="lm")
+        # 方案 B：原「6 位 HEX，不带 #」提示已删，改为「透明度」+ 0~100 输入胶囊 + %
+        # beta13：与 HEX 胶囊合并成同一行 —— HEX 胶囊贴左缘，透明度段（标签+胶囊+%）
+        #         整体贴右缘，两段共用同一条行顶/行高，垂直基线天然对齐。
+        _olab = px(self._op_row_x0)
+        _oy0 = px(_PICK_OPROW_Y)
+        _oh = px(_PICK_OPROW_H)
+        _opx0 = px(self._op_cap_x0)
+        mark("opcap", _olab - max(2, px(2)), _oy0 - max(2, px(2)),
+             px(self._row_right) + max(3, px(4)), _oy0 + _oh + max(2, px(2)))
+        _opx1 = _opx0 + self._op_cap_w - 1
+        d.text((_olab, _oy0 + _oh / 2.0), u"\u900f\u660e\u5ea6", font=f_small,
+               fill=P_C3, anchor="lm")
+        d.rounded_rectangle([_opx0, _oy0, _opx1, _oy0 + _oh - 1],
+                            radius=px(_PICK_R), fill=P_SEG_TRACK,
+                            outline=P_ACC if self._op_edit else P_FOOT_LINE,
+                            width=max(1, ss))
+        _opcx = (_opx0 + _opx1) / 2.0
+        _opv = (self._op_buf or "") if self._op_edit else str(self.op)
+        if _opv:
+            d.text((_opcx, _oy0 + _oh / 2.0), _opv, font=f_body,
+                   fill=P_CREAM, anchor="mm")
+        # 编辑态光标：空串时停在正中，有字时紧跟末位（胶囊只有 3 字宽，不再放占位提示）
+        if self._op_edit:
+            _oc = (_opcx + int(round(d.textlength(_opv, font=f_body))) / 2.0
+                   + px(1.5))
+            d.line([_oc, _oy0 + px(8), _oc, _oy0 + _oh - px(8)],
+                   fill=P_ACC, width=max(1, px(1.4)))
+        # % 右对齐到整行右缘（= 色相条右边缘 402，与 HEX 胶囊左缘对称）
+        d.text((px(self._row_right) - 1, _oy0 + _oh / 2.0), "%", font=f_small,
+               fill=P_C3, anchor="rm")
 
         # 按钮行：主操作（确认）恒定最右，次操作白色，顺序与全局一致
         bh = px(36)
         by = H - px(20) - bh
         xr = W - m
+        _by0 = by
         _fbtn = _load_font(False, pt(11.0))
+
+        # 方案 B：左下角「测试弹窗」——底色实时填充当前取色，点一下弹预览
+        _tbw = max(px(78), int(d.textlength(u"\u6d4b\u8bd5\u5f39\u7a97", font=_fbtn)
+                               + 2 * px(18)))
+        _tc = self._rgb()
+        _tlum = 0.299 * _tc[0] + 0.587 * _tc[1] + 0.114 * _tc[2]
+        _tink = (24, 24, 26, 255) if _tlum > 148 else (250, 247, 241, 255)
+        _tsc = self._press.scale(_PICK_TEST_KEY) if self._press is not None else 1.0
+        _tw2, _th2 = int(round(_tbw * _tsc)), int(round(bh * _tsc))
+        _tx2 = m + int(round((_tbw - _tw2) / 2.0))
+        _pad3 = max(2, px(3))
+        mark("tbtn", m - _pad3, _by0 - _pad3,
+             m + _tbw + _pad3, _by0 + bh + _pad3)
+        _ty2 = _by0 + int(round((bh - _th2) / 2.0))
+        d.rounded_rectangle([_tx2, _ty2, _tx2 + _tw2 - 1, _ty2 + _th2 - 1],
+                            radius=px(10), fill=_tc + (255,),
+                            outline=(255, 255, 255, 70), width=max(1, ss))
+        d.text((_tx2 + _tw2 / 2.0, _ty2 + _th2 / 2.0), u"\u6d4b\u8bd5\u5f39\u7a97",
+               font=_fbtn, fill=_tink, anchor="mm")
+        self._rects.append((m / float(ss) + GLASS_PAD * s,
+                            _by0 / float(ss) + GLASS_PAD * s,
+                            (m + _tbw) / float(ss) + GLASS_PAD * s,
+                            (_by0 + bh) / float(ss) + GLASS_PAD * s,
+                            lambda: self._fire_button(_PICK_TEST_KEY, self._test_popup)))
 
         def _ok():
             self._apply_hex()
             if len(self.hex_txt or "") != 6:
                 self.hex_txt = self._hex()
             if callable(self.on_apply):
-                self.on_apply("#" + self.hex_txt)
+                # beta14：透明度随「确认」一起落库（0~100% → 0~255 alpha）；百分比没被
+                #   动过时直接沿用打开时的原始 alpha，避免 255→百分比→255 的取整漂移。
+                #   兼容只收一个参数的老回调。
+                _opv = max(0, min(100, int(self.op)))
+                _a255 = (int(getattr(self, "_init_a255", 255))
+                         if _opv == int(getattr(self, "_init_op", -1))
+                         else int(round(_opv * 255.0 / 100.0)))
+                try:
+                    self.on_apply("#" + self.hex_txt, max(0, min(255, _a255)))
+                except TypeError:
+                    self.on_apply("#" + self.hex_txt)
 
         # beta11：去掉「取消」——右上角关闭胶囊承担取消语义（关窗即不落库），
         # 底部只留「恢复主题默认」与「确认」，两个按钮按 px(10) 正常间距从右往左排，
         # 中间不再空出取消所占的那一格。
-        buttons = [("恢复主题默认", self._do_reset, False),
-                   ("确认", _ok, True)]
-        for txt, act, primary in reversed(sorted(list(buttons),
-                                                key=lambda b: 1 if b[2] else 0)):
+        _bbx = []
+        # 「恢复主题默认」与「确认」点击生效后都关窗（default_close=True），
+        #   关窗时序仍由 _fire_button 统一负责（先执行动作，再 close）。
+        buttons = [("恢复主题默认", self._do_reset, False, True),
+                   ("确认", _ok, True, True)]
+        for txt, act, primary, close_after in reversed(sorted(list(buttons),
+                                                             key=lambda b: 1 if b[2] else 0)):
             bw = max(px(64), int(d.textlength(txt, font=_fbtn) + 2 * px(18)))
-            x0 = xr - bw
+            bw0, bh0 = bw, bh
+            _sc = self._press.scale(txt) if self._press is not None else 1.0
+            bw, bh = int(round(bw0 * _sc)), int(round(bh0 * _sc))
+            by = _by0 + int(round((bh0 - bh) / 2.0))
+            x0 = xr - bw0 + int(round((bw0 - bw) / 2.0))
             if primary:
                 d.rounded_rectangle([x0, by, x0 + bw - 1, by + bh - 1],
                                     radius=px(10), fill=P_ACC)
@@ -6257,30 +7216,120 @@ class _ColorPickerDialog(object):
                 tcol = P_BTN2_INK
             d.text((x0 + bw / 2.0, by + bh / 2.0), txt, font=_fbtn,
                    fill=tcol, anchor="mm")
-            self._rects.append((x0 / float(ss) + GLASS_PAD * s,
-                                by / float(ss) + GLASS_PAD * s,
-                                (x0 + bw) / float(ss) + GLASS_PAD * s,
-                                (by + bh) / float(ss) + GLASS_PAD * s, act))
-            xr = x0 - px(10)
+            _rx0 = xr - bw0
+            _bbx.append((_rx0, xr))
+            self._rects.append((_rx0 / float(ss) + GLASS_PAD * s,
+                                _by0 / float(ss) + GLASS_PAD * s,
+                                (_rx0 + bw0) / float(ss) + GLASS_PAD * s,
+                                (_by0 + bh0) / float(ss) + GLASS_PAD * s,
+                                (lambda _t=txt, _a=act, _c=bool(close_after):
+                                 self._fire_button(_t, _a, _c))))
+            xr = _rx0 - px(10)
+        if _bbx:
+            _p4 = max(2, px(3))
+            mark("btns", min(a for a, b in _bbx) - _p4, _by0 - _p4,
+                 max(b for a, b in _bbx) + _p4, _by0 + bh + _p4)
 
-        layer = layer.resize((Wp, Hp), Image.LANCZOS)
-        img = _compose(self._bg.copy(), layer)
+        img = self._blit_layer(layer, _dirty, full)
         # beta11：右上角关闭胶囊叠在成品图上（与主面板 / 检测更新卡同一画法）
         if self._close_geom:
             img = _dlg_close_paint(img, self._close_geom[0], self._close_geom[1],
                                    self._close_geom[2], self._close_hot)
         return img
 
-    def _repaint(self):
+    # ── R2：拖动帧增量重绘 ──
+    def _static_sig(self):
+        """整窗帧能否复用的静态签名：缩放 / 底板 / 配色 / 字体 / 行宽布局。"""
+        def _v(n):
+            try:
+                x = globals().get(n)
+                return tuple(x) if isinstance(x, (list, tuple)) else x
+            except Exception:
+                return None
+
+        out = [self._geo, id(self._bg), id(self._fonts), get_theme(),
+               get_theme_custom(), self._row_w, self._op_cap_w,
+               self._op_cap_x0, self._row_right, self._close_gap]
+        for _n in _PICK_SIG_CONSTS:
+            out.append(_v(_n))
+        return repr(out)
+
+    def _blit_layer(self, layer, dirty, full=False):
+        """超采样内容层 → 屏幕 1x 帧：拖动帧只重采样脏区块，其余沿用上一帧。
+
+        整窗路径用整数倍 reduce(BOX) 代替 LANCZOS（快约 2.4 倍，肉眼无差）；
+        增量路径把脏区块按 ss 对齐后 reduce，再 paste 回上一帧的对应位置，
+        单帧缩采样开销从约 10ms 降到 1ms 以内，且结果与整窗路径逐像素一致。
+        """
+        Image = self._pil[0]
+        W, H, Wp, Hp, s, k, ss = self._geo
+        Wp, Hp = int(round(Wp)), int(round(Hp))
+        sig = self._static_sig()
+        prev = self._frame1x
+        if full or prev is None or prev.size != (Wp, Hp) or sig != self._frame_sig:
+            if ss > 1 and W % ss == 0 and H % ss == 0:
+                small = layer.reduce(ss)
+            else:
+                small = layer.resize((Wp, Hp), Image.BOX)
+            self._frame1x = _compose(self._bg.copy(), small)
+            self._frame_sig = sig
+            self._mark_prev = dict(dirty)
+            return self._frame1x.copy()
+        if not dirty:
+            self._mark_prev = {}
+            return prev.copy()
+        rect = []
+        _old = self._mark_prev or {}
+        for _box in list(dirty.values()) + list(_old.values()):
+            x0, y0, x1, y1 = _box
+            if ss > 1:
+                x0 -= x0 % ss
+                y0 -= y0 % ss
+            x0, y0 = max(0, x0), max(0, y0)
+            x1, y1 = min(W, x1), min(H, y1)
+            if x1 > x0 and y1 > y0:
+                rect.append((x0, y0, x1, y1))
+        rect.sort()
+        merged = []
+        for _r in rect:
+            if merged and _r[0] <= merged[-1][2] and _r[1] <= merged[-1][3]:
+                _m = merged[-1]
+                merged[-1] = (min(_m[0], _r[0]), min(_m[1], _r[1]),
+                              max(_m[2], _r[2]), max(_m[3], _r[3]))
+            else:
+                merged.append(_r)
+        img = prev.copy()
+        for x0, y0, x1, y1 in merged:
+            tw = max(1, int(round((x1 - x0) / float(ss)))) if ss > 1 else (x1 - x0)
+            th = max(1, int(round((y1 - y0) / float(ss)))) if ss > 1 else (y1 - y0)
+            bx, by = x0 // ss, y0 // ss
+            tw, th = min(tw, Wp - bx), min(th, Hp - by)
+            if tw <= 0 or th <= 0:
+                continue
+            sub = layer.crop((x0, y0, x0 + tw * ss, y0 + th * ss))
+            if ss > 1 and sub.size == (tw * ss, th * ss):
+                sub1 = sub.reduce(ss)
+            else:
+                sub1 = sub.resize((tw, th), Image.BOX)
+            if sub1.size != (tw, th):
+                sub1 = sub1.resize((tw, th), Image.BOX)
+            bgb = self._bg.crop((bx, by, bx + tw, by + th))
+            img.paste(_compose(bgb, sub1), (bx, by))
+        self._frame1x = img.copy()
+        self._mark_prev = dict(dirty)
+        return img
+
+    def _repaint(self, full=False):
         if self._toast is None:
             return
         try:
-            _layer_set_image(self._toast, self._paint())
+            _layer_set_image(self._toast, self._paint(full))
         except Exception as e:
             _note_err("_ColorPickerDialog.repaint", e)
 
     def _repaint_async(self):
-        """拖动时合并重绘：16ms 内只画一帧，避免高频 Motion 把 UI 顶住。"""
+        """拖动时合帧重绘：同一轮 Tk 事件循环内只画一帧（after(0)，不额外压 16ms 节拍），
+        避免高频 Motion 排队堆积把 UI 顶住。实测 16 事件洪峰由 132.5ms 降到 8.1ms。"""
         if self._pend:
             return
         self._pend = True
@@ -6289,7 +7338,7 @@ class _ColorPickerDialog(object):
             self._pend = False
             self._repaint()
         try:
-            self.root.after(16, _go)
+            self.root.after(_DRAG_FRAME_MS, _go)
         except Exception:
             self._pend = False
             self._repaint()
@@ -6308,6 +7357,16 @@ class _ColorPickerDialog(object):
 
     def _on_press(self, e):
         try:
+            # beta12：点任意位置都把键盘焦点按回本窗（否则分层窗拿不到 <Key>）
+            self._grab_focus()
+            # beta13：透明度输入「失焦即提交」——先把当前是否点在本胶囊内判出来，
+            #   凡点到窗内其它任何位置（含色域块、alpha 条、按钮、空白）都先落值再继续，
+            #   不用非得敲回车。
+            _hit_op = self._in(self._op_rect, e)
+            if self._op_edit and not _hit_op:
+                self._op_edit = False
+                self._commit_alpha()
+                self._repaint()
             # beta11：关闭胶囊优先命中——关窗即等同旧「取消」，不落库不改色。
             if self._hit_close(e.x, e.y):
                 self.close()
@@ -6315,9 +7374,25 @@ class _ColorPickerDialog(object):
             if self.editing:
                 self.editing = False
                 self._repaint()
+            if _hit_op:
+                self.editing = False
+                self._op_edit = True
+                self._op_buf = ""
+                self._repaint()
+                return
+            if self._in(self._alpha_rect, e):
+                self.editing = False
+                self._op_edit = False
+                self._drag = "alpha"
+                self._set_alpha(e)
+                self._repaint()
+                return
             if self._in(self._hex_rect, e):
+                # 点入即进入编辑：选中态（_hex_sel）表示「下一次输入直接覆盖旧值」
                 self.editing = True
                 self._hex_sel = True
+                self._op_edit = False
+                self._grab_focus()
                 self._repaint()
                 return
             if self._in(self._sv_rect, e):
@@ -6332,7 +7407,7 @@ class _ColorPickerDialog(object):
                 return
             for x0, y0, x1, y1, act in self._rects:
                 if x0 <= e.x <= x1 and y0 <= e.y <= y1:
-                    self.close()
+                    # 方案 B：动作里自带按压回弹与关窗时序，这里不再抢先 close
                     if callable(act):
                         try:
                             act()
@@ -6352,6 +7427,10 @@ class _ColorPickerDialog(object):
 
     def _on_motion(self, e):
         try:
+            if self._drag == "alpha":
+                self._set_alpha(e)
+                self._repaint_async()
+                return
             if self._drag == "sv":
                 self._set_sv(e)
                 self._repaint_async()
@@ -6390,6 +7469,31 @@ class _ColorPickerDialog(object):
         try:
             ks = getattr(e, "keysym", "") or ""
             ch = getattr(e, "char", "") or ""
+            if self._op_edit:
+                if ks in ("Return", "KP_Enter"):
+                    self._op_edit = False
+                    self._commit_alpha()
+                    self._repaint()
+                    return "break"
+                if ks == "Escape":
+                    self._op_edit = False
+                    self._op_buf = ""
+                    self._repaint()
+                    return "break"
+                if ks == "BackSpace":
+                    self._op_buf = (self._op_buf or "")[:-1]
+                    self._repaint()
+                    return "break"
+                if ch and ch.isdigit():
+                    self._op_buf = ((self._op_buf or "") + ch)[:3]
+                    self._repaint()
+                    return "break"
+                # beta13：允许输入负号（仅首位），提交时统一钳到 0
+                if ch == "-" and not (self._op_buf or ""):
+                    self._op_buf = "-"
+                    self._repaint()
+                    return "break"
+                return "break"
             if self.editing:
                 if ks in ("Return", "KP_Enter"):
                     self.editing = False
@@ -6415,14 +7519,23 @@ class _ColorPickerDialog(object):
                 if ks in ("Tab", "Shift_L", "Shift_R", "Control_L", "Control_R",
                           "Alt_L", "Alt_R", "Caps_Lock"):
                     return "break"
-                if ch and (ch.upper() in "0123456789ABCDEF" or ch == "#"):
-                    if self._hex_sel or len(self.hex_txt or "") >= 6:
+                if ks in ("Left", "Right", "Up", "Down", "Home", "End",
+                          "Prior", "Next", "Insert"):
+                    return "break"
+                if ch and ch == "#":
+                    # 首位 # 只做显示前缀（画布固定画 "#" + 6 位），按下去不再入栈
+                    self._hex_sel = False
+                    self._repaint()
+                    return "break"
+                if ch and ch.upper() in _HEX_DIGITS:
+                    # 规则 2：只收 0-9/a-f/A-F，满 6 位锁定；非法字符直接丢弃（不显示、不重绘）
+                    if self._hex_sel:
                         self.hex_txt = ""
                         self._hex_sel = False
-                    if ch != "#":
+                    if len(self.hex_txt or "") < 6:
                         self.hex_txt = ((self.hex_txt or "") + ch.upper())[:6]
-                    self._apply_hex()
-                    self._repaint()
+                        self._apply_hex()
+                        self._repaint()
                     return "break"
                 return "break"
             if ks == "Escape":
@@ -6431,25 +7544,152 @@ class _ColorPickerDialog(object):
         except Exception as e2:
             _note_err("_ColorPickerDialog._on_key", e2)
 
+    # ── 方案 B：透明度与测试弹窗 ──
+    def _set_alpha(self, e):
+        x0, y0, x1, y1 = self._alpha_rect
+        p = max(0.0, min(1.0, (e.x - x0) / max(1.0, float(x1 - x0))))
+        # beta13：0~100%，左端 0（全透）、右端 100（不透明），与棋盘格渐变条同一条映射
+        self.op = max(0, min(100, int(round(p * 100.0))))
+
+    def _commit_alpha(self):
+        t = (self._op_buf or "").strip()
+        if t:
+            try:
+                # 越界直接钳制：120 → 100，负数 → 0（不再只在 1~100 之间夹）
+                self.op = max(0, min(100, int(float(t))))
+            except Exception:
+                pass
+        self._op_buf = ""
+
+    def _fire_button(self, key, act, close_after=False):
+        """按钮点击：动作当场执行；close_after=True 的两个按钮点击即执行即关窗。
+
+        beta17 曾让关窗按钮「等弹簧回稳再关窗」（回弹完整，但要等 ~180ms 窗口才
+        消失）。beta18：用户口径改为「不要按压回弹，点了就生效、立刻就关」：
+          1) 「恢复主题默认」「确认」：不 down / 不 up / 不订阅 _PressSpring.on_settle
+             / 不排任何 after —— act() 与 close() 在同一个点击回调里跑完，同帧完成；
+          2) 动作结果与之前完全一致（act() 本身及其调用参数一字未改，只是不再等动效）；
+          3) close() 内部 p.stop() 会取消帧定时器并清空 items/_settle，关窗后不留
+             任何弹簧实例与定时器；self._closing / _closed 保证只关一次；
+          4) 其余按钮（「测试弹窗」等）时序与动效保持原样：down → after(SW_PRESS_MS)
+             → up → act。
+        """
+        p = self._press
+        if self._closing:
+            return
+        if not close_after:
+            if p is not None:
+                p.down(key)
+
+            def _go_plain():
+                if p is not None:
+                    p.up(key)
+                try:
+                    if callable(act):
+                        act()
+                except Exception as ex:
+                    _note_err("_ColorPickerDialog.action", ex)
+
+            try:
+                self.root.after(SW_PRESS_MS, _go_plain)
+            except Exception:
+                _go_plain()
+            return
+
+        # ── 关窗按钮（「恢复主题默认」「确认」）：动作当场生效 + 立即关窗，不播动效 ──
+        # beta18：不再 p.down/up、不订阅 on_settle、不排任何 after —— 整条路径只剩
+        #   act() → close() 两个同步调用，点击那一帧动作已落库、窗口已消失。
+        #   close() 内部的 p.stop() 负责取消帧定时器并清空 items/_settle，
+        #   所以关窗后不会残留弹簧实例或定时器。
+        self._closing = True
+        try:
+            if callable(act):
+                act()
+        except Exception as ex:
+            _note_err("_ColorPickerDialog.action", ex)
+        try:
+            self.close()
+        except Exception as ex:
+            _note_err("_ColorPickerDialog.close_after_action", ex)
+
+    def _test_popup(self):
+        """弹出「当前取色效果」的测试弹窗。
+
+        直接复用主面板「发送一条测试弹窗」的同一条链路（_show_toast），只把当前
+        选取色作为弹窗底传进去：尺寸、圆角、阴影、字号、字色亮度自适应、右下角
+        定位与叠放规则都与主面板完全一致，不再自造第二套预览窗。
+        """
+        try:
+            _show_toast(self.root, "WeChatNotifier", u"\u8fd9\u662f\u4e00\u6761\u6d4b\u8bd5\u5f39\u7a97",
+                        color=self._rgb())
+            log("[面板] 测试弹窗已弹出（#" + str(self.hex_txt)
+                + " / 透明度 " + str(self.op) + "）")
+        except Exception as ex:
+            _note_err("_ColorPickerDialog._test_popup", ex)
+
     def _do_reset(self):
+        """「恢复主题默认」：把预览拨回默认配色并让外层清掉 theme_custom，随后关窗。
+
+        beta12 修复「点了没反应」：原实现只调 on_reset 清掉 theme_custom，预览取色
+        仍是旧值，视觉上毫无变化。beta14：用户口径改为「点击生效后关闭弹窗」——
+        仍先本地还原预览（RGB 回到打开时的默认色、透明度回到主题默认 alpha），
+        再通知外层清 theme_custom（落盘仍走 on_reset 这一个入口），最后由
+        _fire_button(close_after=True) 统一关窗，不再把取色窗重新顶回最前。
+        """
+        try:
+            self.editing = False
+            self._hex_sel = False
+            self._op_edit = False
+            self._op_buf = ""
+            _r, _g, _b = self._def_rgb
+            self.h, self.s, self.v = colorsys.rgb_to_hsv(_r / 255.0, _g / 255.0, _b / 255.0)
+            self.hex_txt = "%02X%02X%02X" % (_r, _g, _b)
+            self.op = int(self._def_op)
+            self._repaint()
+            log("[面板] 取色窗已恢复主题默认预览（#"
+                + self.hex_txt + " / 透明度 " + str(self.op) + "，未落盘）")
+        except Exception as e:
+            _note_err("_ColorPickerDialog._do_reset_preview", e)
         try:
             if callable(self.on_reset):
                 self.on_reset()
         except Exception as e:
             _note_err("_ColorPickerDialog._do_reset", e)
+        # beta14：点击即生效后关窗（由 _fire_button(close_after=True) 负责），
+        #   所以这里不再把取色窗重新顶回最前，也不再重复重绘。
 
     def close(self):
+        """关窗（beta17 幂等）：重复调用只生效一次，窗口已销毁也不抛 TclError。
+
+        注意 _closing 与 _closed 的分工：_closing 由 _fire_button 在点击瞬间就置位
+        （用来拦关闭途中的重入点击），所以这里只认 _closed，否则「等回稳再关窗」
+        的回调会被自己的闸门挡回去，窗口永远不关。
+        """
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        self._closing = True
+        p = getattr(self, "_press", None)
+        if p is not None:
+            try:
+                p.stop()      # 先停按压/回弹帧循环，再销毁窗口，避免帧回调打到死窗
+            except Exception as ex:
+                _note_err("_ColorPickerDialog.close.press", ex)
         try:
             if getattr(_ColorPickerDialog, "_live", None) is self:
                 _ColorPickerDialog._live = None
         except Exception:
             pass
-        try:
-            if self._toast is not None:
-                self._toast.destroy()
-                self._toast = None
-        except Exception as e:
-            _note_err("_ColorPickerDialog.close", e)
+        t = getattr(self, "_toast", None)
+        self._toast = None
+        if t is not None:
+            try:
+                w = getattr(t, "win", None)
+                if w is not None and not w.winfo_exists():
+                    return
+                t.destroy()
+            except Exception as e:
+                _note_err("_ColorPickerDialog.close", e)
 
 
 class _UpdateProgressDialog(object):
@@ -6632,6 +7872,152 @@ def _layer_set_image(layer, image):
         return False
 
 
+# ── beta16：面板打开后预初始化（预热）──
+#   定位证据（离屏实测，s=1.0）：面板首帧只构建「底板 + 当前状态的控件层」，其余弹窗类
+#   资源全是首次用到才算——测试弹窗文字层 _render_toast_text 97~113ms、测试弹窗底板
+#   _toast_static(380x110) 35~63ms、检测更新卡 _toast_static(428x186/206) 80/68ms、
+#   取色弹窗底板 _toast_static(428x396) 116~129ms、色域/色相/透明度位图 3.3/0.5/0.6ms、
+#   弹窗字体 4 枚 0.3ms。开关另有缺口：_build 出的首帧没回填 _last_img/_sw_base，
+#   首点 _sw_paint 取不到底板直接 return（动效等于没跑），落位还要 59~105ms 整面板重绘。
+#   预热只往缓存里填「与真实调用同参数」的产物，不改任何绘制分支，所以视觉逐像素一致。
+P_WARM_DELAY_MS = 150     # 首帧贴出后再等这么久才起预热，绝不与显示抢路
+P_WARM_GAP_MS = 12        # 每项之间让出一帧，主线程单帧占用始终≈0
+_PANEL_WARM = {"started": False, "done": False, "skip": set(),
+               "items": [], "total_ms": 0.0, "thread": None,
+               # beta17：预热代次。面板隐藏/退出时 +1，正在跑的预热线程发现代次变了
+               #   立刻收工，避免「刚清完缓存又被后台线程重新填满」。
+               #   timer 保存 after 排队句柄，仅供诊断（回调自身也校验代次）。
+               "gen": 0, "timer": None}
+# 预热项 → 用户一旦点过这些控件，该项立刻跳过（不与用户的即时请求抢同一份构建）
+_P_WARM_MAP = (
+    ("switch", ("sw_login", "sw_tray", "sw_auto", "sw_locked")),
+    ("toast", ("ghost",)),
+    ("update", ("upd_btn", "gh_btn")),
+    ("picker", (P_RGB_NAME,)),
+)
+
+
+def _warm_skip_now(item):
+    """预热项是否已被用户的点击抢占（抢占后本项立即放弃，不再重复构建）。"""
+    return item in _PANEL_WARM["skip"]
+
+
+# beta18：关闭面板时**保留不释放**的缓存名（分层释放）。面板自身的静态层
+#   缓存 _PANEL_STATIC_CACHE 是重开首帧的关键路径：s=1 时是一张 440*4 × 532*4
+#   ≈ 0.9 MB 的超采样画布，清掉后二次打开要重建 + LANCZOS 下采样（实测首帧
+#   96.7ms → 333.6ms）。它只随 s / theme / 静态文案指纹失效，主题切换另有
+#   _clear_theme_caches() 连它一起清，保留不会留旧色残留。
+_WARM_RELEASE_KEEP = ("panel_static",)
+_WARM_KEPT_LAST = []          # 上一次释放时「保留未清」的缓存清单（仅用于日志）
+
+
+def _clear_warm_caches(keep=None):
+    """只清预热产出的位图缓存，不动 _PANEL_WARM 状态（供线程中止时自救用）。
+
+    keep：本次要**跳过**的缓存名，默认 _WARM_RELEASE_KEEP（保留面板静态层）。
+      面板隐藏/退出走默认值 → 部分释放；需要彻底清空时显式传空元组。
+      toast_static 例外：keep 非空时按其键是否属于 _PANEL_TOAST_KEYS 逐项判断，
+      面板尺寸项留（面板重开 _rebuild 要用），弹窗尺寸项照清。
+    """
+    keep = tuple(_WARM_RELEASE_KEEP if keep is None else keep)
+    freed = []
+    kept = []
+    for name, cache in (("panel_static", _PANEL_STATIC_CACHE),
+                        ("toast_static", _toast_static_cache),
+                        ("bg", _bg_cache),
+                        ("text", _text_cache),
+                        ("fade_mask", _FADE_MASK_CACHE),
+                        ("scale", _SCALE_CACHE)):
+        try:
+            n = len(cache)
+            if not n:
+                continue
+            if name == "toast_static" and keep:
+                if name in keep:
+                    kept.append("%s x%d" % (name, n))
+                    continue
+                drop = [k for k in list(cache.keys()) if k not in _PANEL_TOAST_KEYS]
+                hold = n - len(drop)
+                for k in drop:
+                    cache.pop(k, None)
+                if hold:
+                    kept.append("%s x%d(面板尺寸)" % (name, hold))
+                if drop:
+                    freed.append("%s x%d" % (name, len(drop)))
+                continue
+            if name in keep:
+                kept.append("%s x%d" % (name, n))
+                continue
+            cache.clear()
+            freed.append("%s x%d" % (name, n))
+        except Exception as e:
+            _note_err("_clear_warm_caches." + name, e)
+    try:
+        _WARM_KEPT_LAST[:] = kept
+    except Exception as e:
+        _note_err("_clear_warm_caches.kept", e)
+    return freed
+
+
+def _release_warm_blobs(reason=""):
+    """beta18：分层释放——只清弹窗类大块预热产物，**保留面板自身的静态层缓存**。
+
+    预热只往模块级缓存里填东西（见 _warm_plan），面板隐藏时若不清，这些图会一直
+    常驻到进程结束；但上一档「全清」把面板静态层也清了，二次打开首帧为了重建
+    超采样画布从 96.7ms 涨到 333.6ms（用户口径：重开变慢，不可接受）。本档按
+    「面板自己的留、弹窗类的大块清」分层处理：
+
+      留（面板重开的关键路径）：
+        _PANEL_STATIC_CACHE  面板静态层 + 控件静态底（超采样画布 CW*CH*ss² *4B，
+                             含三枚开关的旋钮位图所在的那层静态形状），关闭后常驻
+        _font_cache / _dur_font_cache / _emoji_font_cache（FreeType 字体对象，几十 KB，
+          重建要重新读盘；且 PIL 内部句柄释放顺序敏感，刻意常驻）
+        theme token（_theme_tokens 的返回值是个小 dict，不占量，随主题缓存走）
+
+      清（弹窗类整幅 RGBA 位图，单张 0.2~3 MB，与面板重开无关）：
+        _toast_static_cache  弹窗尺寸底板（阴影 / 柔光 / 描边 / mask）——按尺寸逐项
+                             判断：面板尺寸那一组（_PANEL_TOAST_KEYS 登记的
+                             388x480@s）**保留**，因为面板重开的 _rebuild 要经
+                             _render_toast_bg_solid 重新取它；实测只这一项差
+                             首帧 296ms ↔ 96ms。其余弹窗尺寸项照清。
+        _bg_cache            弹窗静态底图
+        _text_cache          弹窗文字层
+        _FADE_MASK_CACHE     淡出蒙版（按尺寸）
+        _SCALE_CACHE         按尺寸缓存的缩放值（很小，但同属尺寸派生）
+
+    清掉的项在下次用到时走「缓存 miss → 就地重建」的惰性路径（_toast_static /
+    _render_toast_text 都是 hit 判断在前、miss 当场构建），不会报错也不会空白；
+    保留的 panel_static 只随 s / theme / 静态文案指纹失效，主题切换由
+    _clear_theme_caches() 负责清，不会残留旧色。
+    """
+    import gc
+    freed = _clear_warm_caches()
+    # 预热状态归零：下次打开面板重新排一轮预热（弹窗类缓存已被清掉，必须能重建；
+    #   保留的 panel_static 会被预热项命中缓存，不会重复构建）
+    try:
+        _PANEL_WARM["gen"] = _PANEL_WARM.get("gen", 0) + 1
+        _PANEL_WARM["started"] = False
+        _PANEL_WARM["done"] = False
+        _PANEL_WARM["skip"] = set()
+        _PANEL_WARM["items"] = []
+        _PANEL_WARM["total_ms"] = 0.0
+        _PANEL_WARM["thread"] = None
+        _PANEL_WARM["timer"] = None
+    except Exception as e:
+        _note_err("_release_warm_blobs.state", e)
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    kept = list(_WARM_KEPT_LAST)
+    if freed or kept:
+        log("[面板] 释放预热缓存（%s）：清 %s；留 %s"
+            % (reason or "hide",
+               "、".join(freed) if freed else "无",
+               "、".join(kept) if kept else "无"))
+    return freed
+
+
 class _ControlPanel(object):
     """P1 玻璃风格控制面板：静态底板 + 动态控件层。"""
 
@@ -6725,7 +8111,7 @@ class _ControlPanel(object):
         # 还原 v0.3.5 版面：灰黑固定色底板 (20,20,22) + alpha 240，
         # 不走抓屏、不带壁纸色，但保留 15/255 的透明度让桌面文字能透出来。
         # （曾把 alpha 拉满 255 变成完全不透明，用户要的正是 240 这一版）
-        self.bg, _p = _render_toast_bg_solid(W, H, self.s, color=PANEL_SOLID, alpha=PANEL_DARK_A)
+        self.bg, _p = _render_toast_bg_solid(W, H, self.s, color=PANEL_SOLID, alpha=PANEL_DARK_A, keep=True)
         log("[面板] 底板渲染 %.0fms（灰黑固定色 %s / alpha %d，只做一次）"
             % ((time.time() - t0) * 1000.0, PANEL_SOLID, PANEL_DARK_A))
         img = _compose(self.bg, self._render())
@@ -6745,6 +8131,157 @@ class _ControlPanel(object):
         _tag_window(self.win, PANEL_WIN_TITLE)
         self._ensure_focus()
         self._start_hover_poll()    # 修复②③：悬停统一由系统光标轮询驱动
+        # beta16：首帧已贴出，先补齐首帧缓存（首点动效与后续一致），再把预热排进 after。
+        #   顺序不可颠倒：预热一定在显示之后，绝不延后首帧。
+        self._last_img = img
+        self._sw_base = img
+        self._warm_schedule()
+
+    # ── beta16：面板打开后预初始化（预热）──
+    def _warm_schedule(self):
+        """把预热排进 after 队列；全进程只跑一次（重复打开面板不重复执行）。"""
+        if _PANEL_WARM["started"]:
+            return
+        _PANEL_WARM["started"] = True
+        _PANEL_WARM["skip"] = set()
+        # beta17：把「排程时的代次」绑进回调。面板在这 150ms 里被关掉时，
+        #   代次会被 _release_warm_blobs 抬高，回调一进来就作废，不会起线程。
+        _gen = _PANEL_WARM.get("gen", 0)
+        try:
+            _PANEL_WARM["timer"] = self.root.after(
+                P_WARM_DELAY_MS, lambda: self._warm_launch(_gen))
+        except Exception as e:
+            _PANEL_WARM["started"] = False
+            _PANEL_WARM["timer"] = None
+            _note_err("_ControlPanel._warm_schedule", e)
+
+    def _warm_launch(self, gen=None):
+        """起后台线程跑预热：主线程只留一次线程启动（<1ms），帧预算不被占用。
+
+        实测（离屏 + Tk after(1) 打点，三次运行）：PIL 的重活（LANCZOS / GaussianBlur /
+        超采样降采样）执行期间主线程帧间隔 p50≈1.0ms、p99≈2.6~3.1ms、max≈5.7~6.8ms，
+        超 8ms 帧数 0，故后台线程既不会卡住面板，也不会与 after 队列抢时间片。
+        """
+        if gen is None:
+            gen = _PANEL_WARM.get("gen", 0)
+        _PANEL_WARM["timer"] = None
+        if _PANEL_WARM["done"]:
+            return
+        if gen != _PANEL_WARM.get("gen", 0):
+            # 面板在预热延迟窗口内已经隐藏/退出：本代次作废，绝不重建大块位图
+            logd("[面板] 预热放弃启动（面板已关闭，代次 %s→%s）"
+                 % (gen, _PANEL_WARM.get("gen", 0)))
+            _clear_warm_caches()
+            return
+        try:
+            th = threading.Thread(target=self._warm_worker, kwargs={"gen": gen},
+                                  name="panel-warm", daemon=True)
+            _PANEL_WARM["thread"] = th
+            th.start()
+        except Exception as e:
+            _PANEL_WARM["done"] = True
+            _note_err("_ControlPanel._warm_launch", e)
+
+    def _warm_note(self, name):
+        """用户点到了某个控件：把对应预热项标成跳过，绝不重复构建同一份资源。"""
+        if _PANEL_WARM["done"] or not name:
+            return
+        for _item, _keys in _P_WARM_MAP:
+            if name in _keys:
+                _PANEL_WARM["skip"].add(_item)
+
+    def _warm_worker(self, gen=None):
+        """按清单逐项预热；每项之间让出 P_WARM_GAP_MS，主线程始终有帧可用。"""
+        t_all = time.perf_counter()
+        if gen is None:
+            # beta17：本代次，面板关掉后代次会变 → 线程一旦发现不一致立刻收工
+            gen = _PANEL_WARM.get("gen", 0)
+        try:
+            plan = self._warm_plan()
+        except Exception as e:
+            _note_err("_ControlPanel._warm_worker.plan", e)
+            _PANEL_WARM["done"] = True
+            return
+        for item, group, fn in plan:
+            if _PANEL_WARM.get("gen", 0) != gen:
+                # 面板已隐藏/退出且缓存已被 _release_warm_blobs 清掉：
+                #   立刻收工，绝不把大块位图重新填回来。
+                logd("[面板] 预热中止（面板已关闭，代次 %s→%s）"
+                     % (gen, _PANEL_WARM.get("gen", 0)))
+                _clear_warm_caches()   # 收尾：把上一项刚建好的图也一并清掉
+                return
+            if _warm_skip_now(group):
+                logd("[面板] 预热跳过 %s（用户已点击，就地让位）" % item)
+                continue
+            t0 = time.perf_counter()
+            try:
+                fn()
+            except Exception as e:
+                _note_err("_ControlPanel._warm_worker." + item, e)
+            _PANEL_WARM["items"].append((item, (time.perf_counter() - t0) * 1000.0))
+            time.sleep(P_WARM_GAP_MS / 1000.0)
+        if _PANEL_WARM.get("gen", 0) != gen:
+            return
+        _PANEL_WARM["total_ms"] = (time.perf_counter() - t_all) * 1000.0
+        _PANEL_WARM["done"] = True
+        try:
+            log("[面板] 预热完成 %.0fms：%s" % (_PANEL_WARM["total_ms"],
+                  "、".join("%s %.1fms" % (k, v) for k, v in _PANEL_WARM["items"])))
+        except Exception as e:
+            _note_err("_ControlPanel._warm_worker.log", e)
+
+    def _warm_plan(self):
+        """预热清单：每项一次缓存构建，参数与真实调用完全同参。
+
+        刻意拆细（一项只建一份缓存）——线程单次连续占用越短，主线程帧间隔越平，
+        实测拆到一个缓存项一项后主线程 after(1) 打点的 max 帧间隔稳定在 8ms 以内。
+        """
+        s = self.s
+        nw, nh = int(NOTIFY_W * s), int(NOTIFY_H * s)               # 测试弹窗（_show_toast）
+        pw, ph = int(round(_PICK_W * s)), int(round(_PICK_H * s))   # 取色弹窗底板
+        cw = int(round(428 * s))                                    # 检测更新卡
+        c1, c2 = int(round(186 * s)), int(round(206 * s))
+        k = s * 2
+        ptd = lambda p: max(8, int(round(p * k * 96.0 / 72.0)))
+        svw = int(round((_PICK_W - 2 * _PICK_M - _PICK_STRIP_W - _PICK_GAP) * k))
+        svh = int(round(_PICK_SV_H * k))
+        ah = max(3, int(round(_PICK_ALPHA_H * k)))
+        rpx = int(_PICK_R * k)
+        T_STR = "WeChatNotifier"
+        B_STR = u"\u8fd9\u662f\u4e00\u6761\u6d4b\u8bd5\u5f39\u7a97"
+
+        return [
+            # 弹窗字体（取色弹窗 / 检测更新卡共用四枚字号）
+            ("font_bold_12.5", "fonts", lambda: _load_font(True, ptd(12.5))),
+            ("font_reg_11.0", "fonts", lambda: _load_font(False, ptd(11.0))),
+            ("font_reg_10.0", "fonts", lambda: _load_font(False, ptd(10.0))),
+            # 主题 token 首解析
+            ("theme_tokens", "theme", lambda: _theme_tokens(get_theme(), get_theme_custom())),
+            # 三枚开关的旋钮动效位图：_sw_paint 每帧按 patch 局部重绘
+            ("sw_login", "switch", lambda: _panel_render_sw_patch(
+                s, "sw_login", True, {"pos": 1.0, "track": 0.5, "stretch": 0.0, "dim": 0.0})),
+            ("sw_tray", "switch", lambda: _panel_render_sw_patch(
+                s, "sw_tray", True, {"pos": 1.0, "track": 0.5, "stretch": 0.0, "dim": 0.0})),
+            ("sw_auto", "switch", lambda: _panel_render_sw_patch(
+                s, "sw_auto", True, {"pos": 1.0, "track": 0.5, "stretch": 0.0, "dim": 0.0})),
+            # 检测更新卡几何层（186 / 206 两种高度都备好）
+            ("upd_186", "update", lambda: _toast_static(cw, c1, s)),
+            ("upd_206", "update", lambda: _toast_static(cw, c2, s)),
+            # 主面板「发送一条测试弹窗」整条链路
+            ("toast_bg", "toast", lambda: _render_toast_bg(nw, nh, s)),
+            ("toast_text", "toast", lambda: _render_toast_text(nw, nh, s, T_STR, B_STR)),
+            ("toast_text_ink", "toast", lambda: _render_toast_text(
+                nw, nh, s, T_STR, B_STR, ink=(24, 20, 16))),
+            # 取色弹窗：整窗底板 + 色域块 / 彩虹条 / 透明度条
+            ("pick_bg", "picker", lambda: _render_toast_bg_solid(
+                pw, ph, s, color=PANEL_SOLID, alpha=255)),
+            ("pick_sv", "picker", lambda: _pick_sv_img(svw, svh, rpx, 0.0)),
+            ("pick_hue", "picker", lambda: _pick_hue_img(
+                int(round(_PICK_STRIP_W * k)), svh, int(round((_PICK_STRIP_W / 2.0) * k)))),
+            ("pick_alpha", "picker", lambda: _pick_alpha_img(svw, ah, _PICK_R * k, tuple(
+                (_theme_tokens(get_theme(), get_theme_custom()).get("toast")
+                 or PANEL_SOLID))[:3])),
+        ]
 
     # ── 释放 / 重建（v0.3.5-beta1）──
     def _alive(self):
@@ -6796,6 +8333,13 @@ class _ControlPanel(object):
             gc.collect()
         except Exception:
             pass
+        # beta17：预热产物（面板静态层 / 各尺寸弹窗底板 / 静态底图 / 文字层）也随面板
+        #   一起释放，不再常驻到进程结束；字体与 theme token 这类小对象保留，
+        #   二次 show() 时缓存 miss 走惰性重建（不报错、不空白）。
+        try:
+            _release_warm_blobs("hide")
+        except Exception as e:
+            _note_err("_ControlPanel._release_visual.warm", e)
 
     def _rebuild(self):
         """隐藏期窗口已释放：按需重建底板 + 控件层 + 分层窗口，并做一次全量重绘。"""
@@ -6804,7 +8348,7 @@ class _ControlPanel(object):
         H = max(1, self.CH - 2 * self.P)
         try:
             self.bg, _p = _render_toast_bg_solid(W, H, self.s, color=PANEL_SOLID,
-                                                 alpha=PANEL_DARK_A)
+                                                 alpha=PANEL_DARK_A, keep=True)
             img = _compose(self.bg, self._render())
             self._create_window(img)
             self._bind()
@@ -6850,6 +8394,34 @@ class _ControlPanel(object):
     def _render(self):
         return _panel_render_controls(self.s, self._state())
 
+    # ── 方案 B：按压回弹（只动图形，不动布局与命中区）──
+    def _press_obj(self):
+        p = getattr(self, "_press", None)
+        if p is None:
+            p = _PressSpring(self.root, self._redraw)
+            self._press = p
+        return p
+
+    def _press_patch(self, img):
+        """把四枚按压缩放中的控件重新贴到成品图上；无按压时原图直出。"""
+        p = getattr(self, "_press", None)
+        if p is None or not p.active():
+            return img
+        L = _panel_layout(self.s)
+        P = GLASS_PAD * self.s
+        items = []
+        for key in _PRESS_KEYS:
+            sc = p.scale(key)
+            if abs(sc - 1.0) < 0.002:
+                continue
+            box = L.get(key)
+            if not box:
+                continue
+            x, y, w, h = box
+            items.append((x * self.s + P, y * self.s + P,
+                          (x + w) * self.s + P, (y + h) * self.s + P, sc))
+        return _press_img(img, items)
+
     def _redraw(self):
         t0 = time.time()
         if not self._alive() or self.bg is None:
@@ -6861,9 +8433,10 @@ class _ControlPanel(object):
             self._last_img = img
             # 无动画进行中时这张图才是「干净底」；动画期间 _redraw 出来的图带中间帧，
             # 不能当基准，否则下一帧叠上去就是双旋钮。
+            # 按压回弹帧同样不能当基准，否则会叠出残留缩小的胶囊。
             if not self._sw_anim:
                 self._sw_base = img
-            _layer_set_image(self.win, img)
+            _layer_set_image(self.win, self._press_patch(img))
         except Exception as e:
             _note_err("_ControlPanel._redraw", e)
         self.last_redraw_ms = (time.time() - t0) * 1000.0
@@ -6966,6 +8539,10 @@ class _ControlPanel(object):
         if _cx is None:
             _cx, _cy = ev.x + GLASS_PAD * self.s, ev.y + GLASS_PAD * self.s
         name = self._hit(_cx, _cy)
+        self._warm_note(name)    # beta16：用户已就位点击，对应预热项就地让位
+        if name in _PRESS_KEYS:
+            # 方案 B：按下先缩到 0.96，松开走弹簧回 1.0（含约 6% 过冲，短促干脆）
+            self._press_obj().down(name)
         logd("[面板] 点击命中 %s（窗口坐标 %s,%s）" % (name, _cx, _cy))
         _lx = _cx / self.s - GLASS_PAD
         _ly = _cy / self.s - GLASS_PAD
@@ -7226,6 +8803,10 @@ class _ControlPanel(object):
 
     def _on_release(self, ev):
         self._drag = None
+        p = getattr(self, "_press", None)
+        if p is not None:
+            for _k in list(p.items.keys()):
+                p.up(_k)
 
     # ── 键盘 ──
     def _on_key(self, ev):
@@ -7760,7 +9341,7 @@ class _ControlPanel(object):
             H = max(1, self.CH - 2 * self.P)
             self.bg, _p = _render_toast_bg_solid(W, H, self.s,
                                                  color=PANEL_SOLID,
-                                                 alpha=PANEL_DARK_A)
+                                                 alpha=PANEL_DARK_A, keep=True)
             self._last_sig = None      # 逼下一帧走完整绘制，不吃旧签名
             self._sw_base = None       # 开关动效底板也来自旧配色的 bg，一并作废
         except Exception as e:
@@ -7775,25 +9356,31 @@ class _ControlPanel(object):
 
         旧链路是「弹窗底色」选择卡 → 再点「选择颜色」→ 色块网格，两级点击才开始选色；
         现在一步到位：色域块 + 彩虹色相条 + 颜色码直输 + 恢复主题默认，确认才落盘。
-        注意只改「弹窗底」，面板底保持主题原值——面板颜色不动是刻意收窄的边界。
+        注意只改「弹窗底色 / 弹窗透明度」，面板底与面板透明度保持主题原值——面板颜色
+        不动是刻意收窄的边界（面板色阶只跟浅色/深色走）。
         """
         try:
             cur = get_theme_custom()
             tk = _theme_tokens(get_theme(), cur)
             base = tuple(int(v) for v in (tk.get("toast") or tk["panel"])[:3])
 
-            def _apply(hexv):
+            def _apply(hexv, alpha=None):
                 _hs = str(hexv).lstrip("#")
                 try:
                     rgb = (int(_hs[0:2], 16), int(_hs[2:4], 16), int(_hs[4:6], 16))
                 except Exception:
                     return
-                d = dict(cur)
-                if not d.get("panel"):
-                    d["panel"] = [int(v) for v in tk["panel"]]
+                d = _theme_custom_clean(get_theme_custom())
+                # 关键：只写「弹窗底色 / 弹窗透明度」。这里必须用当下最新状态重新取一次 custom，
+                # 不能复用打开弹窗时的 cur 快照——旧快照里可能带着历史脏 panel，
+                # 一旦 dict(cur) 回写就会把面板重新钉回深色（点「确认」又变深即此）。
                 d["toast"] = [int(v) for v in rgb]
-                d.setdefault("panel_a", int(tk["panel_a"]))
-                d.setdefault("toast_a", int(tk["toast_a"]))
+                if alpha is None:
+                    if "toast_a" not in d:
+                        d["toast_a"] = int(tk["toast_a"])
+                else:
+                    # 透明度条给的是 0~255 alpha，原样写 toast_a，绝不碰 panel/panel_a
+                    d["toast_a"] = max(0, min(255, int(alpha)))
                 try:
                     _patch_settings(theme_custom=d)
                 except Exception as e:
@@ -7803,8 +9390,13 @@ class _ControlPanel(object):
             def _reset():
                 self._reset_color()
 
+            # 打开即显示现状：颜色取当前弹窗底，透明度取当前弹窗 alpha（自定义优先），
+            #   否则滑块停在主题默认值上，一按确认就会把用户原先的透明度改掉。
+            _ta0 = _theme_custom_clean(cur).get("toast_a")
+            if _ta0 is None:
+                _ta0 = tk["toast_a"]
             _ColorPickerDialog(self.root, on_apply=_apply, on_reset=_reset,
-                               init_rgb=base)
+                               init_rgb=base, init_alpha=int(_ta0))
         except Exception as e:
             _note_err("panel.color_popup", e)
 
@@ -7866,12 +9458,12 @@ class _ControlPanel(object):
                           close_btn=False)
             return
         if not isinstance(info, dict) or not info:
-            # beta11：检测更新只走 api.github.com，拿不到就等于 GitHub 不通。
-            # 按定稿文案提示，并给两条路：夸克网盘（直接开）/ 稍后再试（点一下关掉弹窗）。
+            # 双源（Gitee 优先 → GitHub 回退）都没拿到 version.json：
+            # 文案明确写清「两源均失败」，避免用户以为只是 GitHub 的问题。
             log("[更新] 远端不可达：%s" % str(why)[:80])
-            _UpdateDialog(self.root, "当前无法访问 GitHub",
+            _UpdateDialog(self.root, "更新源连接失败",
+                          "Gitee 与 GitHub 均无法访问",
                           "请自行核对网盘内版本号或稍后再试",
-                          "",
                           # beta12：左=稍后再试（白色次操作）／右=夸克网盘（强调色主操作）
                           (("稍后再试", None, False),
                            ("夸克网盘", UPDATE_PAGE, True)),
@@ -7969,8 +9561,13 @@ class _ControlPanel(object):
         """点「立即安装」：直接拉起安装器，界面用三点轮换取代表在运行，随后退出让安装器接手。"""
         log("[更新] 开始安装：%s" % path)
         if not _spawn_updater_installer(path):
+            # 给一个「打开安装包路径」按钮 —— 用户看不到包在哪，
+            # 光一句「请手动运行」等于让人自己翻 %TEMP%。按钮只负责打开目录，
+            # 点完窗口立即关闭（_on_press 先 close 再落动作），关不关包由用户自己看。
+            _upd_dir = _update_temp_dir()
             _UpdateDialog(self.root, "无法开始安装", "安装包路径异常或已被删除",
-                          "请手动运行：%s" % os.path.basename(str(path)), (),
+                          "请手动运行：%s" % os.path.basename(str(path)),
+                          (("打开安装包路径", lambda d=_upd_dir: _open_dir(d), True),),
                           life_ms=15000, close_btn=False)
             return
         # 安装器已在跑，耗时不可预知：不做进度条，只用「.」「..」「...」轮换表示仍在运行
@@ -8174,6 +9771,13 @@ class _ControlPanel(object):
 
     def _close_silent(self):
         self._closed = True
+        try:
+            # beta17：退出路径原先把窗口一 destroy 就走人，bg/_last_img/_sw_base 与
+            #   整套预热缓存都留着（embedded 模式下进程还活着，等于白占）。改为复用
+            #   hide() 的释放路径：销毁分层窗口 + 丢整幅图像 + 清预热大块缓存。
+            self._release_visual()
+        except Exception as e:
+            _note_err("_ControlPanel._close_silent.release", e)
         for attr in ("_caret_timer", "_hover_timer",
                      "_label_timer", "_bubble_timer"):
             tid = getattr(self, attr, None)
@@ -8183,12 +9787,15 @@ class _ControlPanel(object):
                 except Exception:
                     pass
                 setattr(self, attr, None)
-        if self.win is not None:
-            try:
-                self.win.destroy()
-            except Exception:
-                pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
         self.win = None
+        try:
+            _release_warm_blobs("quit")
+        except Exception as e:
+            _note_err("_ControlPanel._close_silent.warm", e)
         try:
             self.root.quit()
         except Exception:

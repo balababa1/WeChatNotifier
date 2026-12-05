@@ -2,7 +2,7 @@
 ; AppId 一经发布必须永远固定，改动会导致覆盖安装识别不到旧路径，变成装出两份
 
 #define MyAppName "WeChatNotifier"
-#define MyAppVersion "0.3.6"
+#define MyAppVersion "0.3.7"
 #define MyAppExeName "WeChatNotifier.exe"
 #define MyAppPublisher "balababa1"
 #define SrcDir "dist\WeChatNotifier"
@@ -31,11 +31,21 @@ OutputBaseFilename={#MyAppName}_Setup_v{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-; 关闭 Inno 自带的 Restart Manager 自动关程序：
-; 本程序是无窗口后台进程，Restart Manager 找不到可见窗口会弹一个用户看不见的等待框，
-; 改由 [Code] 段的 PrepareToInstall 主动走优雅退出通道停掉后台实例。
+; 不显示语言选择页：默认走 [Languages] 第一条（简体中文），英文条目保留不删
+ShowLanguageDialog=no
+; Restart Manager 一律关闭（0.3.7 起）：
+; RM 一旦开启，覆盖安装时只要它认为有程序占用待更新文件，就会插入一页
+; 「以下应用程序正在使用将被安装程序更新的文件」，要求用户在
+; 「自动关闭应用程序 / 不要关闭应用程序」之间二选一 —— 用户把覆盖安装视为
+; 默认同意，这页纯属打扰，默认项选错还会装成「exe 换新、_internal 仍旧」。
+; 关闭 RM 后该页彻底消失；停旧进程全部交给 [Code] 段的自定义静默强杀：
+; 按 QueryNotifierProcs 枚举到的真实 PID 逐个 taskkill /F /T，
+; 不弹窗、不询问、不等用户手动处理。
+; RestartApplications 保持 no：重启时机统一由 [Run] 的 ShouldAutoStart 控制。
 CloseApplications=no
 RestartApplications=no
+; 安装日志写到 %TEMP%\Setup Log*.txt，便于事后核对停进程与删除各步的实际结果
+SetupLogging=yes
 ; 允许任意架构安装（PyInstaller 产物为 x64，但不锁死目录解析）
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -45,7 +55,7 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 ; 桌面快捷方式不使用 [Tasks] 段：改为在安装完成页提供一个默认不勾选的复选框，
-; 由 [Code] 段的 CurPageChanged / NextButtonClick 按用户勾选情况创建。
+; 由 [Code] 段的 NextButtonClick 按用户勾选情况创建。
 ; 这样既不会默认往桌面塞图标，也不会在覆盖安装时因为任务未勾选而删掉已有图标。
 
 [InstallDelete]
@@ -72,6 +82,10 @@ Type: filesandordirs; Name: "{app}\_internal\_tcl_data\msgs"
 
 [Files]
 ; 程序本体
+; 不带 restartreplace：该标志会让复制失败的文件登记为「重启后替换」，
+; 表面安装成功、实际版本没换，属于最难排查的一种假成功。
+; 旧实例已在 CurStepChanged(ssInstall) 里被静默强杀干净，文件必然可写，
+; 万一仍被占用就如实报错中止，不掩盖问题。
 Source: "{#SrcDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; 运行依赖（含 _internal\data 内的图标与提示音等资源）
 ; 注意：此处只打包 _internal 子树，顶层的 data\ 是用户配置目录，绝不进安装包
@@ -87,16 +101,18 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall; Check: ShouldAutoStart
 
 [UninstallDelete]
-; 卸载目标：零残留。程序本体、运行依赖、用户数据（配置/记录/日志/自启脚本/usb 图标）、
-; 快捷方式、注册表项、计划任务全部清除，卸载后不留任何可被再次拉起的东西。
+; 卸载目标：程序本体、运行依赖、快捷方式、注册表项、计划任务全部清除；
+; 个人数据（settings.json / chat-records.json）与运行副产物统一放在 {app}\data 下，
+; 卸载时整目录删除 —— 卸载即清空，不保留配置与聊天记录，也不再弹窗询问。
 ; 条目按书写顺序执行，先子后父，最后才删空目录。
 
 ; 1) 桌面快捷方式由完成页复选框创建，未在 [Icons] 登记，必须在此手动删
 Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"
 ; 2) 开始菜单快捷方式 [Icons] 已登记会自动删，这条用于兜底旧版本遗留
 Type: files; Name: "{autoprograms}\{#MyAppName}.lnk"
-; 3) 用户数据目录：settings.json / chat-records.json / debug.log / debug.log.1 /
-;    error.log / bg_pid.txt / start_hidden.vbs / tray_icon.ico / preview 一律清除
+; 3) 整个 data 目录：整目录删除。settings.json、chat-records.json、日志、诊断、
+;    进程号、临时配置、托盘与预览缓存全在其中，卸载后一律不留。
+;    目录由程序自己创建、路径固定为 {app}\data，不会波及安装目录外的任何位置。
 Type: filesandordirs; Name: "{app}\data"
 ; 4) 运行依赖目录兜底：进程占用导致安装记录删不掉时，卸载阶段再整体删一遍
 Type: filesandordirs; Name: "{app}\_internal"
@@ -106,7 +122,7 @@ Type: files; Name: "{app}\WeChatNotifier*.exe"
 Type: files; Name: "{app}\data\start_hidden.vbs"
 ; 5.1) 自动更新写入软件目录的安装日志（update.log），卸载时一并清除
 Type: files; Name: "{app}\*.log"
-; 6) 目录自身：仅在已空时删除，防止用户把安装目录选成已有目录时误删其内容
+; 6) 安装目录自身：data 已在上面整目录删除，此处仅在已空时才删 {app}
 Type: dirifempty; Name: "{app}"
 
 [Code]
@@ -128,6 +144,25 @@ Type: dirifempty; Name: "{app}"
      强杀留下的 true 标记会在下次启动时被自动复位。
   ───────────────────────────────────────────────────────────────────────────── }
 
+{ 前向声明：Inno 的 Pascal Script 是单遍编译，函数必须先声明后使用。
+  下面这些工具函数之间存在交叉调用（例如 QueryNotifierProcs 里用到 LastPosOf、
+  WriteProbeScript 里用到 LoadJsonText / SaveJsonText），按依赖顺序排都排在前面
+  会让代码可读性变差，干脆统一在此前置声明，正文里按逻辑分组实现。 }
+procedure ArrPush(var A: TArrayOfString; var N: Integer; const S: String); forward;
+function SplitLines(const S: String): TArrayOfString; forward;
+function ParseField(const Line: String; Index: Integer): String; forward;
+procedure WriteProbeScript(const Ps1, OutFile: String); forward;
+function QueryNotifierProcs(): TArrayOfString; forward;
+function SilentKillNotifier(const Phase: String): Boolean; forward;
+procedure EarlyProbeNotifier(); forward;
+function CmdToSettingsPath(const Cmd: String): String; forward;
+function BuildSettingsCandidates(const Procs: TArrayOfString): TArrayOfString; forward;
+function BStr(const B: Boolean): String; forward;
+function LastPosOf(const Sub, S: String): Integer; forward;
+function LoadJsonText(const Path: String; var S: String): Boolean; forward;
+function SaveJsonText(const Path: String; const S: String): Boolean; forward;
+function MarkExitRequested(const Path: String): Boolean; forward;
+
 { 装完是否自动启动新版：
   交互安装默认启动；/SILENT 也启动；/VERYSILENT 默认不启动，除非显式 /AUTOSTART=1。
   自动更新流程由主程序拉起安装包，固定带 /SILENT /NORESTART /AUTOSTART=1，
@@ -139,16 +174,50 @@ end;
 
 const
   { 程序内部 MUTEX_NAME 与此一致；Global\ 需要创建全局命名空间的权限，
-    普通用户态下可能创建在会话命名空间，所以两种都查一遍 }
-  NotifierMutex   = 'Global\WeChatNotifier_BG_v4,WeChatNotifier_BG_v4';
-  { 程序退出轮询间隔 2000ms，留足余量等它落盘 }
-  WaitTotalMs     = 9000;
+    普通用户态下可能创建在会话命名空间，所以两种都查一遍。
+    Panel 互斥体只在「面板独立进程」模式下出现，一并纳入判定，
+    避免主实例已退、面板进程还在占着 _internal 的情况 }
+  NotifierMutex   = 'Global\WeChatNotifier_BG_v4,WeChatNotifier_BG_v4,Global\WeChatNotifier_Panel_v1';
+  { 程序退出轮询间隔 2000ms，留足余量等它落盘（12s = 6 个轮询周期） }
+  WaitTotalMs     = 12000;
   WaitSliceMs     = 250;
+  { 强杀后最多重试 3 轮，每轮杀完再等 4s 让 mutex 释放 }
+  KillRounds      = 3;
+  KillWaitMs      = 4000;
+  { 静默强杀后轮询互斥体释放的分片粒度，只用于确认句柄关掉，不做用户可见等待 }
+  KillStepMs      = 250;
+  { 安装前强杀的互斥体确认粒度：100~150ms，够密到「一个分片内就能发现已释放」，
+    又不至于把 CheckForMutexes 空转到吃 CPU。实测单次探测 0.2~10ms }
+  KillPollMs      = 120;
+  { 安装前强杀阶段最多等这么久。taskkill 用不等待方式发起后，句柄通常在
+    一两百毫秒内释放；这里只做上限保护，超出就交给安装页复检兜底 }
+  KillPollCapMs   = 1500;
   AppUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7F3C2E8-5B41-4D96-8E23-1C6D9B4F7A50}_is1';
 
 var
   { 完成页的「创建桌面快捷方式」复选框，默认不勾选 }
   DesktopShortcutCheck: TNewCheckBox;
+  { 启动阶段那次探测只跑一次，结果只用于写日志 }
+  EarlyProbeDone: Boolean;
+  EarlyProbeFound: Boolean;
+  { 停进程等待期间是否接管安装页的 StatusLabel / ProgressGauge }
+  KillProgressActive: Boolean;
+
+{ 0.3.7 起：安装器启动阶段只探测、只记日志，不做任何终止动作。
+  用户在向导第一页之前双击安装包，可能只是想看看版本然后取消安装；
+  此时若把旧实例杀掉就是纯副作用。真正的结束动作挪到用户点「安装」之后
+  （CurStepChanged(ssInstall) 的 InstallPhaseKill），并在安装页上显示进度。
+  这里只回答「启动那一刻有没有旧实例在跑」，写进安装日志供事后核对。 }
+procedure EarlyProbeNotifier();
+begin
+  if EarlyProbeDone then Exit;
+  EarlyProbeDone := True;
+  EarlyProbeFound := CheckForMutexes(NotifierMutex);
+  if EarlyProbeFound then
+    Log('WeChatNotifier[启动探测]: 检测到旧实例在运行（互斥体被占用）；本阶段不结束进程，等用户点「安装」后再处理')
+  else
+    Log('WeChatNotifier[启动探测]: 未检测到旧实例在运行，无需停进程');
+end;
 
 { 完成页追加一个默认不勾选的桌面快捷方式复选框。
   不用 [Tasks] 段的原因：任务勾选状态在覆盖安装时若为未选，Inno 会把上次
@@ -156,6 +225,9 @@ var
   放到完成页由用户当场决定，就不存在这个副作用。 }
 procedure InitializeWizard();
 begin
+  { 0.3.7 起启动阶段只探测、不杀进程：这里只留一条日志，允许用户看完就取消 }
+  EarlyProbeNotifier();
+
   DesktopShortcutCheck := TNewCheckBox.Create(WizardForm);
   DesktopShortcutCheck.Parent := WizardForm.FinishedPage;
   DesktopShortcutCheck.Left := WizardForm.FinishedLabel.Left;
@@ -207,7 +279,8 @@ end;
 
 { 定位正在运行的那一份实例的 settings.json：
   优先用注册表记录的旧安装目录（运行中的可能是旧版本、装在旧路径），
-  读不到再退回本次安装目录 }
+  读不到再退回本次安装目录。
+  注意：这只是「候选之一」，运行实例未必是这个路径，见 BuildSettingsCandidates }
 function NotifierSettingsPath(): String;
 var
   PrevDir: String;
@@ -217,6 +290,215 @@ begin
   if (PrevDir = '') or (not FileExists(AddBackslash(PrevDir) + 'data\settings.json')) then
     PrevDir := ExpandConstant('{app}');
   Result := AddBackslash(PrevDir) + 'data\settings.json';
+end;
+
+{ ── 运行实例发现机制（0.3.6beta2 新增）─────────────────────────────────
+
+  beta1 覆盖安装失败的根因：
+  停进程链路的两条腿都只认「安装版」形态，一旦运行实例不是安装版就全失效。
+    腿一 优雅退出：只往注册表 InstallLocation 指向的 data\settings.json 写
+         exit_requested，可运行的进程读的是它自己所在目录的配置 —— 源码模式
+         跑 pythonw.exe wechat_notifier.py 时读的是源码目录那份，退出标记
+         写进了没人监视的文件，白等 9 秒。
+    腿二 强杀兜底：只按进程名 WeChatNotifier_v* / WeChatNotifier 匹配，
+        源码模式的进程名是 pythonw.exe，永远匹配不到，Stop-Process 空跑。
+  两条腿都失效后只能弹窗要求用户手动结束进程，覆盖安装就此卡死。
+  （0.3.7 起改为不等待、直接按真实 PID 静默强杀，见 SilentKillNotifier。）
+
+  修复思路：不再猜路径和进程名，改为「先问系统」—— 枚举真正持有本程序
+  特征的进程（名字匹配或命令行含 wechat_notifier.py），从它们的可执行
+  目录与命令行反推配置路径，再按 PID 精确结束。 }
+procedure ArrPush(var A: TArrayOfString; var N: Integer; const S: String);
+begin
+  if N >= GetArrayLength(A) then
+    SetArrayLength(A, N + 8);
+  A[N] := S;
+  N := N + 1;
+end;
+
+function SplitLines(const S: String): TArrayOfString;
+var
+  T: String;
+  P, N: Integer;
+  A: TArrayOfString;
+begin
+  SetArrayLength(A, 0);
+  N := 0;
+  T := S;
+  StringChangeEx(T, #13#10, #10, True);
+  StringChangeEx(T, #13, #10, True);
+  while T <> '' do
+  begin
+    P := Pos(#10, T);
+    if P = 0 then
+    begin
+      ArrPush(A, N, T);
+      T := '';
+    end
+    else
+    begin
+      ArrPush(A, N, Copy(T, 1, P - 1));
+      T := Copy(T, P + 1, Length(T) - P);
+    end;
+  end;
+  SetArrayLength(A, N);
+  Result := A;
+end;
+
+{ 取一行里第 Index 个 | 之后、下一个 | 之前的字段（Index 从 1 开始） }
+function ParseField(const Line: String; Index: Integer): String;
+var
+  P, I, StartPos, EndPos: Integer;
+begin
+  Result := '';
+  StartPos := 1;
+  for I := 1 to Index do
+  begin
+    P := Pos('|', Copy(Line, StartPos, Length(Line) - StartPos + 1));
+    if P = 0 then
+    begin
+      { 最后一个字段没有右边界：整段剩余都算 }
+      Result := Copy(Line, StartPos, Length(Line) - StartPos + 1);
+      Exit;
+    end;
+    EndPos := StartPos + P - 1;
+    if I = Index then
+    begin
+      Result := Copy(Line, StartPos, EndPos - StartPos);
+      Exit;
+    end;
+    StartPos := EndPos + 1;
+  end;
+end;
+
+{ 把探测脚本写到临时目录。脚本内容全 ASCII，路径由参数传入并转义单引号，
+  避免中文安装路径在 ANSI/UTF-8 之间转换出错。 }
+procedure WriteProbeScript(const Ps1, OutFile: String);
+var
+  S, Q: String;
+begin
+  { PowerShell 单引号字符串里，单引号本身用两个单引号转义 }
+  Q := OutFile;
+  StringChangeEx(Q, '''', '''''', True);
+  S :=
+    '$out = ''' + Q + '''' + #13#10 +
+    'if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }' + #13#10 +
+    '$rows = New-Object System.Collections.ArrayList' + #13#10 +
+    'foreach ($p in @(Get-CimInstance Win32_Process)) {' + #13#10 +
+    '  $nm = '''' ; if ($p.Name) { $nm = $p.Name }' + #13#10 +
+    '  $cmd = '''' ; if ($p.CommandLine) { $cmd = $p.CommandLine }' + #13#10 +
+    '  $dir = '''' ; if ($p.ExecutablePath) { $dir = Split-Path -Parent $p.ExecutablePath }' + #13#10 +
+    '  $hit = $false' + #13#10 +
+    '  if (($nm -like ''WeChatNotifier*'') -and ($nm -notlike ''*Setup*'') -and ($nm -notlike ''unins*'')) { $hit = $true }' + #13#10 +
+    '  if ($cmd -like ''*wechat_notifier.py*'') { $hit = $true }' + #13#10 +
+    '  if ($hit) { [void]$rows.Add((''{0}|{1}|{2}'' -f $p.ProcessId, $dir, $cmd)) }' + #13#10 +
+    '}' + #13#10 +
+    '$rows | Set-Content -LiteralPath $out -Encoding UTF8' + #13#10;
+  SaveJsonText(Ps1, S);
+end;
+
+{ 枚举候选进程，返回每行 PID|可执行目录|完整命令行 }
+function QueryNotifierProcs(): TArrayOfString;
+var
+  PsExe, Ps1, OutFile, S: String;
+  RC: Integer;
+begin
+  SetArrayLength(Result, 0);
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PsExe) then Exit;
+  Ps1 := ExpandConstant('{tmp}\wn_procs.ps1');
+  OutFile := ExpandConstant('{tmp}\wn_procs.txt');
+  DeleteFile(OutFile);
+  WriteProbeScript(Ps1, OutFile);
+  if not FileExists(Ps1) then Exit;
+  Exec(PsExe,
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + Ps1 + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, RC);
+  S := '';
+  if FileExists(OutFile) and LoadJsonText(OutFile, S) then
+    Result := SplitLines(S);
+  Log('WeChatNotifier: 进程探测到 ' + IntToStr(GetArrayLength(Result)) + ' 条记录');
+end;
+
+{ 从命令行里的 wechat_notifier.py 反推源码模式的配置路径 }
+function CmdToSettingsPath(const Cmd: String): String;
+var
+  P, Q: Integer;
+  S: String;
+begin
+  Result := '';
+  if Cmd = '' then Exit;
+  P := Pos('wechat_notifier.py', Cmd);
+  if P <= 0 then Exit;
+  S := Copy(Cmd, 1, P + Length('wechat_notifier.py') - 1);
+  { 去掉前面的解释器路径：取最后一个空格之后的部分，再去掉引号 }
+  Q := LastPosOf(' ', S);
+  if Q > 0 then
+    S := Copy(S, Q + 1, Length(S) - Q);
+  S := RemoveQuotes(Trim(S));
+  if S = '' then Exit;
+  Result := AddBackslash(ExtractFileDir(S)) + 'data\settings.json';
+  { 只接受确实存在的文件，避免拼出无意义路径 }
+  if not FileExists(Result) then
+    Result := '';
+end;
+
+{ 汇总所有可能的配置文件路径：注册表旧目录、本次安装目录、用户态默认位置、
+  以及从每个候选进程反推出的路径。任一存在即可用于写退出标记。 }
+function BuildSettingsCandidates(const Procs: TArrayOfString): TArrayOfString;
+var
+  Raw, Out2: TArrayOfString;
+  N, M, I, K: Integer;
+  PrevDir, P, CmdP, Line: String;
+  Dup: Boolean;
+begin
+  SetArrayLength(Raw, 0);
+  N := 0;
+
+  PrevDir := '';
+  if RegQueryStringValue(HKA, AppUninstallKey, 'InstallLocation', PrevDir) and (PrevDir <> '') then
+    ArrPush(Raw, N, AddBackslash(PrevDir) + 'data\settings.json');
+  ArrPush(Raw, N, ExpandConstant('{app}\data\settings.json'));
+  ArrPush(Raw, N, ExpandConstant('{localappdata}\Programs\{#MyAppName}\data\settings.json'));
+  ArrPush(Raw, N, ExpandConstant('{userappdata}\{#MyAppName}\data\settings.json'));
+
+  for I := 0 to GetArrayLength(Procs) - 1 do
+  begin
+    Line := Trim(Procs[I]);
+    if Line = '' then Continue;
+    { 字段 2 = 可执行目录，字段 3 = 命令行 }
+    P := ParseField(Line, 2);
+    if P <> '' then
+    begin
+      CmdP := AddBackslash(P) + 'data\settings.json';
+      if FileExists(CmdP) then ArrPush(Raw, N, CmdP);
+    end;
+    CmdP := CmdToSettingsPath(ParseField(Line, 3));
+    if CmdP <> '' then ArrPush(Raw, N, CmdP);
+  end;
+
+  { 去重并只保留真实存在的文件 }
+  SetArrayLength(Out2, 0);
+  M := 0;
+  for I := 0 to N - 1 do
+  begin
+    P := Raw[I];
+    if not FileExists(P) then Continue;
+    Dup := False;
+    for K := 0 to M - 1 do
+      if CompareText(Out2[K], P) = 0 then
+      begin
+        Dup := True;
+        Break;
+      end;
+    if Dup then Continue;
+    ArrPush(Out2, M, P);
+  end;
+  SetArrayLength(Out2, M);
+  Log('WeChatNotifier: 候选配置 ' + IntToStr(M) + ' 个');
+  for I := 0 to M - 1 do
+    Log('WeChatNotifier:   候选[' + IntToStr(I) + '] = ' + Out2[I]);
+  Result := Out2;
 end;
 
 { 往 settings.json 里塞入 exit_requested = true
@@ -288,13 +570,16 @@ begin
   end;
 end;
 
-function RequestGracefulExit(): Boolean;
+{ 往单个 settings.json 写 exit_requested=true。
+  抽成独立函数，是为了让 RequestGracefulExit 能对「多个候选配置」逐个写 ——
+  beta1 只写注册表 InstallLocation 那一份，运行的实例读的却是自己目录那份，
+  退出标记等于写进了空处。 }
+function MarkExitRequested(const Path: String): Boolean;
 var
-  Path, S, Pre, Ins: String;
+  S, Pre, Ins: String;
   Brace: Integer;
 begin
   Result := False;
-  Path := NotifierSettingsPath();
   if not FileExists(Path) then Exit;
 
   { settings.json 由程序以 UTF-8 写入，这里也必须按 UTF-8 读写。
@@ -318,13 +603,54 @@ begin
   Result := SaveJsonText(Path, S);
 end;
 
-{ 轮询等后台进程自己退出 }
-function WaitNotifierExit(): Boolean;
+{ 通知所有可能的运行实例退出：先枚举进程，再对每个真实存在的候选配置写标记。
+  返回 True 表示至少成功写入一处（后续还要靠 WaitNotifierExit 确认真的退了）。 }
+function RequestGracefulExit(): Boolean;
+var
+  Procs, Paths: TArrayOfString;
+  I, Hit: Integer;
+begin
+  Result := False;
+  Procs := QueryNotifierProcs();
+  Paths := BuildSettingsCandidates(Procs);
+
+  if GetArrayLength(Paths) = 0 then
+  begin
+    { 一个候选都没有：多半是进程以别的方式启动、配置在别处。
+      这里不放弃，退回原逻辑再试一次注册表/安装目录那份 }
+    if MarkExitRequested(NotifierSettingsPath()) then
+    begin
+      Log('WeChatNotifier: 无候选，退回单路径写标记成功');
+      Result := True;
+    end
+    else
+      Log('WeChatNotifier: 无候选且单路径写标记失败');
+    Exit;
+  end;
+
+  Hit := 0;
+  for I := 0 to GetArrayLength(Paths) - 1 do
+  begin
+    if MarkExitRequested(Paths[I]) then
+    begin
+      Hit := Hit + 1;
+      Result := True;
+      Log('WeChatNotifier: 已写入退出标记 -> ' + Paths[I]);
+    end
+    else
+      Log('WeChatNotifier: 写退出标记失败 -> ' + Paths[I]);
+  end;
+  Log('WeChatNotifier: 退出标记命中 ' + IntToStr(Hit) + ' 处');
+end;
+
+{ 轮询等后台进程自己退出。TotalMs 可配，优雅退出与强杀后等 mutex 释放
+  用不同时长：后者只需要确认句柄关掉，不必等满 12 秒 }
+function WaitNotifierExit(const TotalMs: Integer): Boolean;
 var
   Elapsed: Longint;
 begin
   Elapsed := 0;
-  while Elapsed < WaitTotalMs do
+  while Elapsed < TotalMs do
   begin
     if not CheckForMutexes(NotifierMutex) then
     begin
@@ -337,86 +663,225 @@ begin
   Result := not CheckForMutexes(NotifierMutex);
 end;
 
-{ 最后的强杀兜底：只用系统自带 powershell.exe，不用 pwsh 7。
-  匹配规则刻意避开安装器自己：安装包进程名是 WeChatNotifier_Setup_vX.Y.Z，
-  若用 WeChatNotifier* 通配，powershell 会把正在运行的安装器一并杀掉，
-  现象是安装以 -1 直接退出且没有任何提示。
-  所以只匹配主程序的两种命名：带版本号的 WeChatNotifier_v* 与无版本号的 WeChatNotifier。 }
+{ 强杀兜底：按 PID 精确结束，不再依赖进程名。
+  beta1 的做法是 Get-Process -Name 'WeChatNotifier_v*','WeChatNotifier' | Stop-Process，
+  只要运行实例不叫这个名（源码模式是 pythonw.exe、或用户改过 exe 名）就一个都杀不到。
+  现在改为：
+    1) 用 QueryNotifierProcs 枚举（进程名匹配 + 命令行含 wechat_notifier.py 双条件）；
+    2) taskkill /F /T /PID 逐个杀，/T 连子进程一起，避免 python 拉起的子进程残留；
+    3) 每轮杀完等 KillWaitMs 让互斥体句柄真正释放，最多 KillRounds 轮。
+  仍然不用 -Name 通配：安装器自身进程名以 WeChatNotifier 开头，通配会把自己杀穿，
+  表现为安装以 -1 静默退出、无任何提示。 }
 function ForceKillNotifier(): Boolean;
 var
-  RC: Integer;
-  PsExe: String;
+  Procs: TArrayOfString;
+  Line, PidStr, TaskKill: String;
+  I, Round, RC, Killed: Integer;
 begin
   Result := False;
-  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  if not FileExists(PsExe) then Exit;
+  TaskKill := ExpandConstant('{sys}\taskkill.exe');
+  if not FileExists(TaskKill) then Exit;
 
-  Exec(PsExe,
-    '-NoProfile -NonInteractive -WindowStyle Hidden -Command ' +
-    '"Get-Process -Name ''WeChatNotifier_v*'',''WeChatNotifier'' -ErrorAction SilentlyContinue | Stop-Process -Force"',
-    '', SW_HIDE, ewWaitUntilTerminated, RC);
-  Sleep(800);
+  for Round := 1 to KillRounds do
+  begin
+    Procs := QueryNotifierProcs();
+    Killed := 0;
+    for I := 0 to GetArrayLength(Procs) - 1 do
+    begin
+      Line := Trim(Procs[I]);
+      if Line = '' then Continue;
+      PidStr := Trim(ParseField(Line, 1));
+      if PidStr = '' then Continue;
+      if Exec(TaskKill, '/F /T /PID ' + PidStr, '', SW_HIDE, ewWaitUntilTerminated, RC) then
+      begin
+        Killed := Killed + 1;
+        Log('WeChatNotifier: 强杀 PID ' + PidStr + ' rc=' + IntToStr(RC));
+      end
+      else
+        Log('WeChatNotifier: 调用 taskkill 失败 PID ' + PidStr);
+    end;
+    Log('WeChatNotifier: 第 ' + IntToStr(Round) + ' 轮强杀 ' + IntToStr(Killed) + ' 个');
+
+    if not CheckForMutexes(NotifierMutex) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if WaitNotifierExit(KillWaitMs) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if Killed = 0 then
+      Sleep(WaitSliceMs);
+  end;
   Result := not CheckForMutexes(NotifierMutex);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  SettingsFile: String;
-  OK: Boolean;
+
+{ ── 等待期间的进度反馈（0.3.7 新增）────────────────────────────────────
+
+  停旧进程的等待只有几百毫秒，但哪怕 300ms 的完全静止也会被感知成「点了安装没反应」。
+  这里把等待切成 KillPollMs（120ms）一片，每片都把已等毫秒数写进安装页的
+  ProgressGauge.Position，并把 StatusLabel 换成本动作的文案，让等待表现为进度推进。
+  只用 WizardForm 上已存在的两个控件做纯属性赋值，不做任何字符串解析或时间取值，
+  每个分片后调一次 WizardForm.Update 立即重绘（Inno 脚本不支持 Application.ProcessMessages，
+  Update 会同步处理挂起的重绘消息，效果等同）。 }
+procedure BeginKillProgress(const Text: String);
 begin
-  Result := '';
-  NeedsRestart := False;
+  if WizardForm = nil then Exit;
+  KillProgressActive := True;
+  WizardForm.StatusLabel.Caption := Text;
+  WizardForm.ProgressGauge.Min := 0;
+  WizardForm.ProgressGauge.Max := KillPollCapMs;
+  WizardForm.ProgressGauge.Position := 0;
+  WizardForm.Update;
+end;
 
-  SettingsFile := NotifierSettingsPath();
-  Log('WeChatNotifier: 检测互斥体 = ' + BStr(CheckForMutexes(NotifierMutex)));
-  Log('WeChatNotifier: 配置文件路径 = ' + SettingsFile);
-  Log('WeChatNotifier: 配置文件存在 = ' + BStr(FileExists(SettingsFile)));
+procedure StepKillProgress(const Elapsed: Integer);
+begin
+  if not KillProgressActive then Exit;
+  if WizardForm = nil then Exit;
+  if Elapsed > WizardForm.ProgressGauge.Max then
+    WizardForm.ProgressGauge.Max := Elapsed;
+  WizardForm.ProgressGauge.Position := Elapsed;
+  WizardForm.Update;
+end;
 
-  { 没在跑就直接装，首次安装走这条 }
+{ 交还给安装流程：进度条复位成中性状态，随后 Inno 复制文件时会自己重设 Max/Position，
+  这里不留下「满格进度条」这种假象 }
+procedure EndKillProgress();
+begin
+  if not KillProgressActive then Exit;
+  KillProgressActive := False;
+  if WizardForm = nil then Exit;
+  WizardForm.ProgressGauge.Min := 0;
+  WizardForm.ProgressGauge.Max := 100;
+  WizardForm.ProgressGauge.Position := 0;
+end;
+
+{ 安装路径专用的无条件静默强杀（最简实现，只调用实战验证过的接口）。
+   覆盖安装被用户视为默认同意，这里不写退出标记、不等优雅退出、不弹任何询问框：
+     - taskkill /F /IM WeChatNotifier.exe /T 用 ewNoWait 发起，立刻返回不阻塞；
+       按映像名精确命中安装态实例（安装器自己是 WeChatNotifier_Setup_vXXX.exe，
+       与目标名不同，不会被自己杀穿），/T 连子进程一起结束，避免子进程继续占着 _internal。
+     - 发完之后按 KillPollMs（120ms）粒度轮询 CheckForMutexes，上限 KillPollCapMs（1500ms），
+       互斥体一释放就返回 True。
+     - 只有互斥体仍被占用才回落慢通道 QueryNotifierProcs 按 PID 精确强杀兜底
+       （源码模式跑的是 pythonw.exe、或用户改过 exe 名时，按映像名杀不到）。
+   Phase 只用于日志区分调用点（0.3.7 起只有 ssInstall 阶段的「安装阶段」一处）。 }
+function SilentKillNotifier(const Phase: String): Boolean;
+var
+  TaskKill, PidStr: String;
+  Procs: TArrayOfString;
+  I, RC, Elapsed: Integer;
+begin
+  Result := True;
   if not CheckForMutexes(NotifierMutex) then
   begin
-    Log('WeChatNotifier: 进程未运行，直接安装');
+    Log('WeChatNotifier[' + Phase + ']: 互斥体未被占用，无需停进程');
     Exit;
   end;
 
-  { 在跑：先给它一个体面退场的机会 }
-  OK := RequestGracefulExit();
-  Log('WeChatNotifier: 写退出标记结果 = ' + BStr(OK));
-  if OK then
+  TaskKill := ExpandConstant('{sys}\taskkill.exe');
+  if not FileExists(TaskKill) then
   begin
-    if WaitNotifierExit() then
-    begin
-      Log('WeChatNotifier: 程序已优雅退出');
-      Exit;
-    end;
-    Log('WeChatNotifier: 优雅退出超时');
+    Log('WeChatNotifier[' + Phase + ']: 找不到 taskkill.exe');
+    Result := False;
+    Exit;
   end;
 
-  { 优雅退出没成功（配置目录异常 / 程序卡死）：强杀 }
-  OK := ForceKillNotifier();
-  Log('WeChatNotifier: 强杀结果 = ' + BStr(OK));
-  if OK then Exit;
+  if Exec(TaskKill, '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewNoWait, RC) then
+    Log('WeChatNotifier[' + Phase + ']: 已发起 taskkill /F /IM {#MyAppExeName} /T，RC=' + IntToStr(RC))
+  else
+    Log('WeChatNotifier[' + Phase + ']: 发起 taskkill 失败，RC=' + IntToStr(RC));
 
-  { 还是不行就停下来，别让用户装到一半才失败回滚 }
-  Result := '检测到 WeChatNotifier 后台进程仍在运行，无法继续安装。' + #13#10 + #13#10 +
-            '请在任务栏托盘右键退出「WeChatNotifier」（或在任务管理器中结束 WeChatNotifier 进程）后重新运行安装程序。';
+  Elapsed := 0;
+  while Elapsed < KillPollCapMs do
+  begin
+    Sleep(KillPollMs);
+    Elapsed := Elapsed + KillPollMs;
+    { 每片推进一次安装页进度条：等待 12 片封顶，肉眼可见地在走 }
+    StepKillProgress(Elapsed);
+    if not CheckForMutexes(NotifierMutex) then
+    begin
+      Log('WeChatNotifier[' + Phase + ']: 互斥体已释放，轮询耗时 ' + IntToStr(Elapsed) + 'ms');
+      Result := True;
+      Exit;
+    end;
+  end;
+
+  Log('WeChatNotifier[' + Phase + ']: ' + IntToStr(KillPollCapMs) + 'ms 内互斥体仍被占用，回落按 PID 强杀');
+  if KillProgressActive and (WizardForm <> nil) then
+    WizardForm.StatusLabel.Caption := '正在强制结束 WeChatNotifier 的残留进程…';
+  Procs := QueryNotifierProcs();
+  for I := 0 to GetArrayLength(Procs) - 1 do
+  begin
+    PidStr := Trim(ParseField(Procs[I], 1));
+    if PidStr = '' then Continue;
+    if Exec(TaskKill, '/F /T /PID ' + PidStr, '', SW_HIDE, ewWaitUntilTerminated, RC) then
+      Log('WeChatNotifier[' + Phase + ']: 强杀 PID ' + PidStr + ' rc=' + IntToStr(RC))
+    else
+      Log('WeChatNotifier[' + Phase + ']: 调用 taskkill 失败 PID ' + PidStr);
+  end;
+
+  Elapsed := 0;
+  while Elapsed < KillPollCapMs do
+  begin
+    Sleep(KillPollMs);
+    Elapsed := Elapsed + KillPollMs;
+    StepKillProgress(Elapsed);
+    if not CheckForMutexes(NotifierMutex) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  Result := not CheckForMutexes(NotifierMutex);
 end;
 
-{ ═══════════════════════ 卸载阶段：做到零残留 ═══════════════════════
+{ 0.3.7 起 PrepareToInstall 只做一次毫秒级探测，不结束任何进程：
+   真正的停进程在紧随其后的 CurStepChanged(ssInstall) 里做——那时向导已经切到
+   安装页，StatusLabel 与 ProgressGauge 都可见，等待可以表现为进度推进。
+   这里探测只为把「进入安装前」的状态写进日志，和 ssInstall 阶段的结果对照。
+   返回空串表示永不中止安装：杀不掉时不做任何弹窗，交给安装流程自己报错。 }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  NeedsRestart := False;
+  if CheckForMutexes(NotifierMutex) then
+    Log('WeChatNotifier[安装前探测]: 互斥体仍被占用，将在 ssInstall 阶段带进度静默结束旧进程')
+  else
+    Log('WeChatNotifier[安装前探测]: 互斥体未被占用，无需停进程');
+end;
 
-  为什么以前卸载会剩一大堆：
-  1) 安装包只在 PrepareToInstall 里停进程，卸载流程完全没有停进程逻辑。
-     后台实例只要在跑，它就把 WeChatNotifier_vX.Y.Z.exe 和 _internal 下的
-     python3xx.dll、tcl/tk 等 DLL 全占着，卸载器删除必然失败；Inno 遇到
-     删不掉的文件会跳过并弹「有部分内容未能被删除，但您可以手动删除它们」，
-     结果就是整个 _internal 目录原样留下。
-  2) 卸载删除清单里只有桌面快捷方式一条，data 目录从未登记删除。
-  3) 程序「开机自启」是靠 schtasks 建的计划任务 WeChatNotifier（ONLOGON，
-     跑 data\start_hidden.vbs），这是程序自己建的，Inno 完全不知道，
-     卸载后任务还在，下次登录 wscript 会去拉起一个已经不存在的程序。
-  4) 旧版本还把自启写在 HKCU 的 Run 值里，同样不属于 Inno 管辖。
+{ 用户点「安装」之后真正结束旧实例的地方。
+  时机：向导已切到安装页、文件尚未开始复制，此时窗口是活的，改 StatusLabel
+  与 ProgressGauge 用户能立刻看到；动作本身仍是 taskkill 不等待发起 +
+  120ms 粒度轮询 CheckForMutexes（上限 1500ms）+ 超时才回落按 PID 精确强杀，
+  全程无询问框、无选择框。 }
+procedure InstallPhaseKill();
+begin
+  if not CheckForMutexes(NotifierMutex) then
+  begin
+    Log('WeChatNotifier[安装阶段]: 互斥体未被占用，无需停进程');
+    Exit;
+  end;
+  BeginKillProgress('正在关闭已运行的 WeChatNotifier…');
+  if SilentKillNotifier('安装阶段') then
+    Log('WeChatNotifier[安装阶段]: 旧实例已结束，继续安装')
+  else
+    Log('WeChatNotifier[安装阶段]: 旧实例未能结束，互斥体仍被占用；交由安装流程按文件占用情况报错');
+  EndKillProgress();
+end;
 
-  下面三段全部只用 Inno 内置函数与系统自带 exe，不依赖 PowerShell 7。 }
+{ ssInstall 是「文件开始复制之前」的钩子，配合 PrepareToInstall 完成停旧进程 }
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    InstallPhaseKill();
+end;
+
 
 { 卸载前把后台实例停干净，顺序和安装前一致：优雅退出优先，强杀兜底。
   返回 True 表示确认已无实例在跑。 }
@@ -434,7 +899,7 @@ begin
   Log('WeChatNotifier: 卸载前检测到后台在运行，走优雅退出');
   GraceOK := RequestGracefulExit();
   if GraceOK then
-    GraceOK := WaitNotifierExit();
+    GraceOK := WaitNotifierExit(WaitTotalMs);
   if GraceOK then
   begin
     Log('WeChatNotifier: 卸载前后台已优雅退出');
@@ -519,6 +984,14 @@ begin
     Log('WeChatNotifier: 已删除 HKCU Software 键')
   else
     Log('WeChatNotifier: HKCU Software 键不存在或删除失败');
+
+  { 自动更新把安装包下载到 %TEMP%\WeChatNotifier_Update 再拉起，
+    程序自己只在「下次启动」时清理已装上的包；用户卸载后不会再启动，
+    这个目录会一直躺在临时区换。属于运行缓存、不是用户资产，卸载时直接删。 }
+  if DelTree(ExpandConstant('{%TEMP}\WeChatNotifier_Update'), True, True, True) then
+    Log('WeChatNotifier: 已清理临时更新包目录')
+  else
+    Log('WeChatNotifier: 临时更新包目录不存在或删除失败');
 end;
 
 { 卸载前把当初移走的微信自身自启项回写（只在备份存在时动作，缺的不补、不新建）。
@@ -546,19 +1019,19 @@ begin
     Log('WeChatNotifier: 调用微信自启回写失败');
 end;
 
-{ usUninstall 在卸载器开始删除文件之前触发，是停进程的唯一正确时机：
-  放晚了文件已被占用，放早了这个回调还不存在。 }
 { 卸载收尾自检：删不干净时明确告知，而不是静默留一堆尾巴。
   这个函数只在发现残留时弹窗，干净卸载不会打扰用户。 }
 procedure ReportResidueIfAny();
 var
   RC: Integer;
-  Left1, Left2: Boolean;
+  Left1, Left2, Left3, Left4: Boolean;
   SchTasks: String;
 begin
   SchTasks := ExpandConstant('{sys}\schtasks.exe');
   Left1 := False;
   Left2 := False;
+  Left3 := False;
+  Left4 := False;
   if FileExists(SchTasks) then
   begin
     if Exec(SchTasks, '/query /tn WeChatNotifier', '', SW_HIDE,
@@ -568,15 +1041,47 @@ begin
             ewWaitUntilTerminated, RC) then
       Left2 := (RC = 0);
   end;
-  if Left1 or Left2 or RegKeyExists(HKCU, 'Software\WeChatNotifier') or
+
+  { 机器级自启项：程序以管理员身份运行过就会写到 HKLM（含 32 位重定向分支），
+    普通权限卸载删不掉，旧版自检只查 HKCU 会漏报，这里补齐 }
+  if RegValueExists(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Run',
+                    'WeChatNotifier') or
+     RegValueExists(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Run',
+                    'WeChatAutoLogin') or
+     RegValueExists(HKLM, 'Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run',
+                    'WeChatNotifier') or
+     RegKeyExists(HKLM, 'Software\WeChatNotifier') or
+     RegKeyExists(HKLM, 'Software\Wow6432Node\WeChatNotifier') then
+    Left3 := True;
+
+  { 临时区的更新包缓存 }
+  if DirExists(ExpandConstant('{%TEMP}\WeChatNotifier_Update')) then
+    Left4 := True;
+
+  if Left1 or Left2 or Left3 or Left4 or
+     RegKeyExists(HKCU, 'Software\WeChatNotifier') or
      RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
                     'WeChatNotifier') then
-    MsgBox('程序主体已删除，但系统里仍留下了自启动项或注册表项。' + #13#10#13#10 +
+  begin
+    if Left3 then
+      Log('WeChatNotifier: 卸载自检发现机器级残留（需要管理员权限才能清除）');
+    if Left4 then
+      Log('WeChatNotifier: 卸载自检发现临时更新包目录残留');
+    MsgBox('程序主体已删除，但系统里仍留下了自启动项、注册表项或临时文件。' + #13#10#13#10 +
            '请右键「以管理员身份运行」本程序目录下的 unins000.exe 再卸载一次，'
-           + '或手动删除计划任务 WeChatNotifier / WeChatAutoLogin。',
+           + '或手动删除计划任务 WeChatNotifier / WeChatAutoLogin，'
+           + '以及临时目录下的 WeChatNotifier_Update 文件夹。',
            mbInformation, MB_OK);
+  end;
 end;
 
+{ usUninstall 在卸载器开始删除文件之前触发，是停进程的唯一正确时机：
+  放晚了文件已被占用，放早了这个回调还不存在。
+  三步顺序有依赖，不可调换：
+    1) 停进程 —— 不停则后续删除必失败；
+    2) 回写微信自启 —— 依赖 data\wechat_autostart_backup.txt，必须先于
+       任何删 data 的动作；
+    3) 清计划任务与注册表项 —— 与 data 无依赖，放最后。 }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then

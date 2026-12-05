@@ -2,7 +2,7 @@
 build/
 dist/
 *.spec
-!WeChatNotifier_beta025d.spec
+!WeChatNotifier.spec
 
 # Python
 __pycache__/
