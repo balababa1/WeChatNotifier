@@ -2,7 +2,7 @@
 ; AppId 一经发布必须永远固定，改动会导致覆盖安装识别不到旧路径，变成装出两份
 
 #define MyAppName "WeChatNotifier"
-#define MyAppVersion "0.3.7"
+#define MyAppVersion "0.3.8"
 #define MyAppExeName "WeChatNotifier.exe"
 #define MyAppPublisher "balababa1"
 #define SrcDir "dist\WeChatNotifier"

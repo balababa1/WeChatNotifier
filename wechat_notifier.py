@@ -43,7 +43,7 @@ WX_AS_BAK_D   = DATA_DIR / "wechat_autostart_backup_files"
 # ── 常量 ──
 # 版本号单一真源：本地测试统一用 betaN 命名（beta1、beta2…），
 # 正式发版才改回 0.3.x 数字段。beta 标签不进 exe 版本资源（见 _is_beta_tag）。
-VERSION = "0.3.7"
+VERSION = "0.3.8"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
 # 远端版本清单（按序尝试，前一个连不上/超时/内容不合法才试下一个）：
@@ -147,8 +147,8 @@ _ERR_SILENT_PREFIX = (
     "_boost_timer_resolution", "_panel_mutex_acquire", "_pid_alive",
     "_process_image_path", "_cleanup_stray_processes", "_task_exists",
     "_task_xml_text", "_vbs_points_to", "_activate_wechat_focus", "_wake_existing_panel",
-    # 退出与后台流程的收尾动作
-    "run_background", "run_prerender", "_check_exit", "_flush_records",
+    # 读不到会话 / 后台流程的收尾动作
+    "read_sessions", "run_background", "run_prerender", "_check_exit", "_flush_records",
     "_mark_records_dirty", "_on_tray_event", "main.hint_flag",
 )
 
@@ -1695,16 +1695,19 @@ def _toast_static(w, h, s):
     return out
 
 
-def _render_toast_bg(w, h, s, gx=None, gy=None, color=None):
+def _render_toast_bg(w, h, s, gx=None, gy=None, color=None, alpha=None):
     """普通弹窗底（固定色纯黑面板 + 同一套阴影/描边/高光，不抓屏）。
 
     E3：取消屏幕抓取后不再有玻璃透视，底色统一走 PANEL_SOLID，与面板/红包同源，
     首帧也无抓屏开销。gx/gy 保留形参仅兼容旧调用点，已不使用。
     color 非空时改用指定底色（测试弹窗走强调色），否则仍用 PANEL_SOLID。
+    alpha 为空时沿用全局 NT_ALPHA（未定制透明度的旧调用点行为不变）；非空时按该值
+    逐像素合成，供取色窗测试弹窗按滑杆当前透明度预览。
     """
     return _render_toast_bg_solid(w, h, s,
                                   color=(tuple(color) if color else PANEL_SOLID),
-                                  alpha=NT_ALPHA)
+                                  alpha=(NT_ALPHA if alpha is None
+                                         else max(0, min(255, int(alpha)))))
 
 def _render_toast_text(w, h, s, title, body, ink=None, ink_set=None):
     """普通弹窗文字层（画布尺寸，内容区偏移 P），带柔和投影
@@ -1740,25 +1743,39 @@ def _render_toast_text(w, h, s, title, body, ink=None, ink_set=None):
 
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     items = []
+    # v0.3.8.4：投影层的 1 倍副本。投影本身就是糊的，没必要在 6 倍画布上画它，
+    # 这里单独记一套 1x 坐标 + 1x 字体，渲染时只在 1 倍画布上铺一遍再整体放大。
+    pj_items = []
     if f_h is not None:
         items.append((px, P * S + int(11 * s) * S, "微信", f_h, c_tag, "la"))
+        pj_items.append((P + int(16 * s), P + int(11 * s), "微信",
+                         _load_font(False, _pt2px(9, s))))
     if f_t is not None:
-        items.append((px, P * S + int(34 * s) * S,
-                      _ellipsize(probe, title[:30], f_t, max_w),
-                      f_t, c_main, "la"))
+        _t_txt = _ellipsize(probe, title[:30], f_t, max_w)
+        items.append((px, P * S + int(34 * s) * S, _t_txt, f_t, c_main, "la"))
+        pj_items.append((P + int(16 * s), P + int(34 * s), _t_txt,
+                         _load_font(True, _pt2px(12, s))))
     if f_b is not None:
         bt = body[:60] + ("..." if len(body) > 60 else "")
-        items.append((px, P * S + int(56 * s) * S,
-                      _ellipsize(probe, bt, f_b, max_w),
-                      f_b, c_sub, "la"))
+        _b_txt = _ellipsize(probe, bt, f_b, max_w)
+        items.append((px, P * S + int(56 * s) * S, _b_txt, f_b, c_sub, "la"))
+        pj_items.append((P + int(16 * s), P + int(56 * s), _b_txt,
+                         _load_font(False, _pt2px(10, s))))
 
     img = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
-    # 先铺投影层再叠清晰层
-    proj = Image.new("RGBA", (KW, KH), (0, 0, 0, 0))
+    # 先铺投影层再叠清晰层。
+    # v0.3.8.4：投影层改 1 倍画布渲染后放大——原来在 6 倍画布（2592×696，1.80M 像素）
+    # 上做半径 30 的高斯模糊，等于扫 180 万像素只为得到一片模糊色，单次约 139ms 全跑在
+    # Tk 主线程上；这段时间消息泵停摆，已有弹窗冻结，阻塞结束后才在 2.4ms 内逐格跳完
+    # 上移，肉眼观感就是「连点几下时上面的旧窗闪一下」。降到 1 倍（432×116，50K 像素）
+    # 后同参数模糊只扫 2.8% 的像素，耗时落回 20ms 量级，另省掉一层 6.9MB 的 RGBA。
+    # 文字清晰层仍是 6 倍 LANCZOS 下采样，视觉锐度不变。
+    proj = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
     pd = ImageDraw.Draw(proj)
-    for (x, y, txt, fnt, _fill, anchor) in items:
-        _draw_text_mixed(pd, x, y + 2 * S, txt, fnt, (10, 12, 30, 90), anchor)
-    img.alpha_composite(proj.filter(ImageFilter.GaussianBlur(GS_TS_BLUR * S / 2)))
+    for (qx, qy, qt, qf) in pj_items:
+        _draw_text_mixed(pd, qx, qy + 2, qt, qf, (10, 12, 30, 90), "la")
+    img.alpha_composite(proj.filter(
+        ImageFilter.GaussianBlur(max(1, GS_TS_BLUR // 2))).resize((KW, KH), Image.BILINEAR))
     d = ImageDraw.Draw(img)
     for (x, y, txt, fnt, fill, anchor) in items:
         _draw_text_mixed(d, x, y, txt, fnt, fill, anchor)
@@ -2080,6 +2097,12 @@ def _apply_fade(img, d=None):
     return out
 
 
+# v0.3.8 闪框修复：分层弹窗首帧映射用的屏幕外坐标。
+# -32000 是 Windows 上「把窗口移到屏幕外」的通行取值（Tk 自身也用这个数）；
+# 虚拟桌面坐标有效范围是 ±32767，所以它必定落在所有显示器之外。
+_TOAST_OFFSCREEN = -32000
+
+
 class _LayeredToast(object):
     """分层弹窗：Tk Toplevel(overrideredirect [+ topmost]) 加 WS_EX_LAYERED，
     用 UpdateLayeredWindow 贴 32bpp BGRA 位图，实现真正的每像素 alpha 圆角。
@@ -2105,7 +2128,24 @@ class _LayeredToast(object):
         self.win.overrideredirect(True)
         if topmost:
             self.win.attributes("-topmost", True)
-        self.win.geometry(f"{self.w}x{self.h}+{self.pos[0]}+{self.pos[1]}")
+        # ── 方案一：窗口被映射之前，先给原生句柄加 WS_EX_LAYERED ──
+        # 分层窗口的客户区完全由 UpdateLayeredWindow 的位图决定，只要 layered
+        # 先于映射生效，Tk 的默认底色刷就再没有机会被画到屏幕上。
+        # winfo_id() 会强制 Tk 建出底层窗口（但不显示），此时取 hwnd 是安全的。
+        try:
+            _h_pre = self.win.winfo_id()
+            if _h_pre:
+                for _hw_pre in (_user32.GetParent(_h_pre), _h_pre):
+                    if _hw_pre:
+                        _ex_pre = _user32.GetWindowLongW(_hw_pre, GWL_EXSTYLE)
+                        _user32.SetWindowLongW(_hw_pre, GWL_EXSTYLE,
+                                               _ex_pre | WS_EX_LAYERED | WS_EX_NOACTIVATE)
+        except Exception:
+            pass          # 预置失败不致命：方案二仍然兜底，行为退回改动前的时序
+        # ── 方案二：首帧映射到屏幕外，随后由 ULW 原子「移入 + 贴图」 ──
+        # UpdateLayeredWindow 的 pptDst 会同时提交位置与内容，因此屏幕上不会
+        # 出现「窗口已存在、位图尚未就绪」的那一帧（就是闪白/闪黑框的来源）。
+        self.win.geometry(f"{self.w}x{self.h}+{_TOAST_OFFSCREEN}+{_TOAST_OFFSCREEN}")
         self.win.update_idletasks()
         inner = self.win.winfo_id()
         parent = _user32.GetParent(inner)
@@ -2114,6 +2154,13 @@ class _LayeredToast(object):
             if hwnd:
                 self._attach(hwnd, is_top)
         self.blit(*self.pos)
+        # 同步 Tk 侧的位置记录。此处刻意不调 update_idletasks：只要让 Tk 记下
+        # 正确坐标即可，否则 Tk 仍认为窗口在屏幕外，后续任何一次 idle 都可能
+        # 把它弹回去；而不触发 idle 就不会产生第二次实际移动。
+        try:
+            self.win.geometry(f"{self.w}x{self.h}+{self.pos[0]}+{self.pos[1]}")
+        except Exception:
+            pass
         if topmost:
             self.set_topmost()
 
@@ -2192,11 +2239,11 @@ class _LayeredToast(object):
         return ok
 
     def move(self, x, y):
-        try:
-            self.win.geometry(f"{self.w}x{self.h}+{int(x)}+{int(y)}")
-            self.win.update_idletasks()
-        except Exception:
-            pass
+        # v0.3.8.2：位移只走一次 ULW 原子提交（UpdateLayeredWindow 的 pptDst 同时带位置与位图）。
+        # 原实现先 Tk geometry() 触发 SetWindowPos 把窗口搬到新位置，再由 blit() 贴新位图，
+        # 两者之间是一段空档窗口期——任何时刻被重绘/截屏都只能看到「旧位图安在新位置上」，
+        # 也就是用户看到的那个突然闪一下的框（位移帧）。删掉 geometry/update_idletasks 后
+        # 位置与位图在同一次调用里提交，中间态不存在。Tk 侧无人读取窗口坐标，删除零影响。
         self.blit(x, y)
 
     def winfo_exists(self):
@@ -2234,6 +2281,25 @@ def _place_toast(t, x, y, w, h):
             t.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
     except Exception:
         pass
+
+
+def _reflow_toasts(keep, x, base_y, offset, P, CW, CH):
+    """把已有弹窗按「新窗将占最底部」整体上移一格。
+
+    v0.3.8.3：本函数必须在**新窗建好并贴到位之后**调用。
+    旧顺序是先上移旧窗再渲染新窗，底部会空出一格等新窗画完，
+    实测这段空档可达 107ms，正是肉眼看到的「闪一下」。
+    """
+    # v0.3.8.4：倒序推进（最贴近新窗的那一格先让位，再逐层往上推）。
+    # 正序时最上面的窗先跳到最高处，其余窗还在原位等，整列在几十毫秒里呈
+    # 「上面先空出来 → 下面再补上」的错位感；倒序让每次让位都紧挨着已经让过的下一格，
+    # 目标坐标完全不变，只是提交顺序反过来。
+    n = len(keep)
+    for i in range(n - 1, -1, -1):
+        existing = keep[i]
+        new_y = base_y - (n - i) * offset
+        _place_toast(existing, x - P, new_y - P, CW, CH)
+
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2422,7 +2488,7 @@ def _show_hint_toast(root):
         _note_err("_show_hint_toast", e)
 
 
-def _show_toast(root, title, body, color=None):
+def _show_toast(root, title, body, color=None, alpha=None):
     """普通消息弹窗（分层窗口 + PIL 超采样，右下角，位置与红包弹窗一致）
 
     底色只跟随「弹窗底」：默认取当前主题 token 的 toast（深 #141416 / 浅 #FCFCFD），
@@ -2456,9 +2522,7 @@ def _show_toast(root, title, body, color=None):
     base_y = screen_h - nh - bottom_off
 
     offset = nh + gap
-    for i, existing in enumerate(root.active_toasts):
-        new_y = base_y - (len(root.active_toasts) - i) * offset
-        _place_toast(existing, x - P, new_y - P, CW, CH)
+    _reflow = list(root.active_toasts)
 
     y = base_y
 
@@ -2466,7 +2530,11 @@ def _show_toast(root, title, body, color=None):
     # 字色统一由 _toast_ink_set 按「最终底色亮度」推导（深 / 浅主题同一套逻辑）：
     # 旧实现在这里只看自定义色的 RGB、且亮底才换深墨、其余退回当前主题字色——
     # 浅色主题的 nt_* 本身就是深墨，于是「浅色主题 + 深色弹窗底」仍画深墨字（看不清）。
-    _rgb, _ta = None, None
+    # alpha 为空 → 全部沿用原行为（其余调用点逐像素不变）；非空 → 底板光栅与整窗
+    # BLENDFUNCTION 两个出口统一用这一个值，消除「取色窗走全局旧 NT_ALPHA、主面板
+    # 走 toast_a」的口径分裂。
+    _alpha = None if alpha is None else max(0, min(255, int(alpha)))
+    _rgb, _ta = None, _alpha
     if color is not None:
         # 取色窗「测试弹窗」：底色用当前选取色，字色沿用同一套亮度阈值自动适配，
         # 其余（尺寸 / 圆角 / 阴影 / 字号 / 位置）全部走本条链路，不另造一套窗口。
@@ -2475,7 +2543,6 @@ def _show_toast(root, title, body, color=None):
         except Exception as e:
             _note_err("_show_toast.color", e)
             _rgb = None
-        _ta = int(NT_ALPHA)
     if _rgb is None:
         try:
             _tk = _theme_tokens(get_theme(), get_theme_custom())
@@ -2484,16 +2551,21 @@ def _show_toast(root, title, body, color=None):
                 _rgb = tuple(int(v) for v in list(_cust)[:3])
             else:
                 _rgb = tuple(int(v) for v in (_tk.get("toast") or _tk["panel"]))[:3]
-            _ta = _tk.get("toast_a")
+            _ta = _tk.get("toast_a") if _alpha is None else _alpha
         except Exception as e:
             _note_err("_show_toast.theme", e)
             if color is None:
                 _rgb, _ta = None, None
     _ink_set = _toast_ink_set(_rgb, _ta) if _rgb is not None else None
-    bg, _ = _render_toast_bg(nw, nh, s, x, y, color=_rgb)
+    bg, _ = _render_toast_bg(nw, nh, s, x, y, color=_rgb, alpha=_ta)
     img = _compose(bg, _render_toast_text(nw, nh, s, title, body, ink_set=_ink_set))
-    tw = _LayeredToast(root, img, x - P, y - P, const_alpha=NT_ALPHA,
+    tw = _LayeredToast(root, img, x - P, y - P,
+                       const_alpha=(NT_ALPHA if _ta is None
+                                    else max(0, min(255, int(_ta)))),
                        fade=_scale_px(GLASS_FADE, s))
+
+    # 新窗已占住最底部，再整体上移旧窗：底部全程不留空位
+    _reflow_toasts(_reflow, x, base_y, offset, P, CW, CH)
 
     def close():
         try:
@@ -2606,9 +2678,7 @@ def _show_redpacket_toast(root, title, body):
     x = screen_w - nw - margin
     base_y = screen_h - nh - bottom_off
     offset = nh + gap
-    for i, existing in enumerate(root.active_toasts):
-        new_y = base_y - (len(root.active_toasts) - i) * offset
-        _place_toast(existing, x - P, new_y - P, CW, CH)
+    _reflow = list(root.active_toasts)
 
     y = base_y
 
@@ -2616,6 +2686,9 @@ def _show_redpacket_toast(root, title, body):
     img = _compose(bg, _render_redpacket_text(nw, nh, s, title, body))
     tw = _LayeredToast(root, img, x - P, y - P, const_alpha=RP_ALPHA,
                        fade=_scale_px(GLASS_FADE, s))
+
+    # 新窗已占住最底部，再整体上移旧窗：底部全程不留空位
+    _reflow_toasts(_reflow, x, base_y, offset, P, CW, CH)
 
     # 仅红包消息：弹窗出现即异步播放提示音（异常静默，绝不影响弹窗）
     _play_redpacket_sound()
@@ -2913,13 +2986,14 @@ def _empty_log_on():
 
 
 def _note_empty(reason):
-    """记一轮「读不到会话」。v0.3.7 起默认只留内存态，不写任何日志文件。
+    """记一轮「读不到会话」。只记内存态，不写任何日志文件。
 
-    触发限频（第 _EMPTY_WARN_AT 轮、之后每 20*_EMPTY_WARN_AT 轮）且
-    _EMPTY_LOG_ENV 打开时，才写入 error.log（按需排障用）。
+    历史：v0.3.7 曾在限频命中且 _EMPTY_LOG_ENV 打开时写 error.log，但「微信未登录 /
+    控件未就绪」属预期状态，写盘只会制造噪音日志，故整段移除；_EMPTY_STREAK 与
+    _EMPTY_TRACE 照旧累积，排障仍可读内存 trace。_empty_log_on() 保留但不再被调用，
+    _ERR_SILENT_PREFIX 也已含 read_sessions，兜住可能存在的其它入口。
     """
     _EMPTY_STREAK[0] += 1
-    n = _EMPTY_STREAK[0]
     try:
         _EMPTY_LAST[0] = reason
         _EMPTY_TRACE.append((datetime.now().strftime("%H:%M:%S"), reason))
@@ -2927,9 +3001,6 @@ def _note_empty(reason):
             del _EMPTY_TRACE[:-_EMPTY_TRACE_MAX]
     except Exception:
         pass
-    if n == _EMPTY_WARN_AT or (n > _EMPTY_WARN_AT and n % (20 * _EMPTY_WARN_AT) == 0):
-        if _empty_log_on():
-            _note_err("read_sessions 连续 %d 轮读不到会话: %s" % (n, reason))
 
 
 def _clear_empty():
@@ -4189,6 +4260,12 @@ P_DUR_MENU_W = 52.0            # 菜单宽（去「秒」后只需两位数字�
 P_DUR_ITEM_H = 30.0            # 单项高（命中区在 _hit 里按行补足）
 P_DUR_MENU_PAD = 6.0           # 菜单上下内边距
 P_DUR_MENU_R = 10.0            # 菜单圆角
+# 展开菜单的三枚配色随主题：深色沿用原值（逐像素不变），浅色换成浅底深字。
+# 旧实现把菜单底 (23,25,29) 写死在绘制段里，而选项文字用随主题刷新的 P_CREAM，
+# 浅色主题下就变成「深底 + 深墨字」，等于看不清。
+P_DUR_MENU_BG = (23, 25, 29)       # 菜单底（不透明）
+P_DUR_MENU_HI = (255, 255, 255)    # 悬停条 / 描边的叠加色（浅色主题反相为黑）
+P_DUR_MENU_CUR = (232, 168, 92)    # 当前值文字色（深色琥珀 / 浅色深绿）
 P_DUR_OPTS = (5, 6, 8, 10, 12, 15)   # beta8：六个可选停留秒数（去 3，补 6）
 P_FIELD_PAD = 9                        # 输入框内文字左右内边距
 
@@ -4364,6 +4441,8 @@ _THEME_DARK = dict(
     seg_ink_on=(24, 18, 10, 255), seg_hover=(255, 255, 255, 72),
     btn2_fill=(255, 255, 255, 243), btn2_line=(255, 255, 255, 255),
     btn2_ink=(30, 26, 22, 255), bar_track=(255, 255, 255, 30),
+    # 停留时间展开菜单：深色沿用 beta6/beta7 的深底 + 白色叠加（与原值一致）
+    menu_bg=(23, 25, 29), menu_hi=(255, 255, 255), menu_cur=(232, 168, 92),
 )
 # 浅色：面板底 #F6F6F8、弹窗底 #FCFCFD，文字三档按 255/158/132 的 alpha 阶梯
 # （三级灰在浅底上 45% 只有 2.88:1，抬到 132 才过 4.5:1）。
@@ -4389,6 +4468,9 @@ _THEME_LIGHT = dict(
     # 浅底上纯白按钮会「消失」，所以浅色分支的次按钮加一圈淡描边
     btn2_fill=(255, 255, 255, 255), btn2_line=(0, 0, 0, 34),
     btn2_ink=(28, 30, 34, 255), bar_track=(0, 0, 0, 26),
+    # 停留时间展开菜单：浅底 #FFFFFF + 黑色叠加（白底上「混白」等于没混，必须反相），
+    # 当前值文字用深绿 #2E7D4A（白底 4.9:1），替代深色的琥珀
+    menu_bg=(255, 255, 255), menu_hi=(0, 0, 0), menu_cur=(46, 125, 74),
 )
 
 _THEME_STATE = [THEME_DARK, {}]        # [mode, custom]
@@ -4489,6 +4571,10 @@ def _theme_globals_map(tk):
         "P_SEG_INK_ON": tk["seg_ink_on"], "P_SEG_HOVER": tk["seg_hover"],
         "P_BTN2_FILL": tk["btn2_fill"], "P_BTN2_LINE": tk["btn2_line"],
         "P_BTN2_INK": tk["btn2_ink"], "P_BAR_TRACK": tk["bar_track"],
+        # v0.3.7 修复：停留时间展开菜单的底 / 叠加色 / 当前值文字色随主题刷新
+        "P_DUR_MENU_BG": tuple(tk["menu_bg"]),
+        "P_DUR_MENU_HI": tuple(tk["menu_hi"]),
+        "P_DUR_MENU_CUR": tuple(tk["menu_cur"]),
     }
 
 
@@ -5151,6 +5237,61 @@ def _panel_render_sw_patch(s, key_, on, a):
 # ── v0.3.5beta1：圆形 RGB 色盘图标（经典色相环）──
 
 
+# ── v0.3.8：面板渲染间隙保活消息泵 ──
+# 整帧渲染期间主线程被占满，Windows 会把窗口标记为「未响应」。这里只在绘制循环
+# 之间的空隙把队列里可安全丢弃/重算的几类消息取出派发一次；遇到其它任何消息立即
+# 退出（不消费、不回投），所以输入消息零丢失；派发期间以 busy 标志防重入。
+_PUMP_STATE = {"busy": False, "api": None, "ctypes": None, "msg": None}
+
+
+def _pump_keepalive():
+    """渲染循环间隙抽空 Windows 消息队列，避免窗口被标记「未响应」。
+
+    仅处理 WM_NULL(0x0000) / WM_PAINT(0x000F) / WM_TIMER(0x0113) /
+    WM_ERASEBKGND(0x0014)，其它消息原样留在队列（输入零丢失、零重入）。
+    单次最多派发 64 条；异常全部吞掉；非 Windows 平台直接返回。
+    """
+    if sys.platform != "win32":
+        return
+    if _PUMP_STATE["busy"]:
+        return
+    try:
+        if _PUMP_STATE["api"] is None:
+            import ctypes
+            from ctypes import wintypes
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                         wintypes.UINT, wintypes.UINT, wintypes.UINT]
+            u32.PeekMessageW.restype = wintypes.BOOL
+            u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            u32.TranslateMessage.restype = wintypes.BOOL
+            u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            u32.DispatchMessageW.restype = ctypes.c_ssize_t
+            _PUMP_STATE["ctypes"] = ctypes
+            _PUMP_STATE["msg"] = wintypes.MSG()
+            _PUMP_STATE["api"] = u32
+        ctypes = _PUMP_STATE["ctypes"]
+        msg = _PUMP_STATE["msg"]
+        u32 = _PUMP_STATE["api"]
+        p_msg = ctypes.byref(msg)
+        _SAFE_TYPES = (0x0000, 0x000F, 0x0113, 0x0014)
+        _PUMP_STATE["busy"] = True
+        try:
+            for _ in range(64):
+                if not u32.PeekMessageW(p_msg, None, 0, 0, 0):
+                    break
+                if int(msg.message) not in _SAFE_TYPES:
+                    break
+                if not u32.PeekMessageW(p_msg, None, 0, 0, 1):
+                    break
+                u32.TranslateMessage(p_msg)
+                u32.DispatchMessageW(p_msg)
+        finally:
+            _PUMP_STATE["busy"] = False
+    except Exception:
+        _PUMP_STATE["busy"] = False
+
+
 def _panel_render_controls(s, st):
     """渲染面板控件层（RGBA，尺寸 = 内容区物理像素）。
 
@@ -5194,6 +5335,7 @@ def _panel_render_controls(s, st):
                      ("sw_auto", bool(st.get("auto_on")))):
         x, y, tw, th = L[key_]
         _sw_draw(d, px, rr, x, y, tw, th, on, _anim.get(key_))
+    _pump_keepalive()
 
     # ── v0.3.5-beta4：停留时间 = 正圆（30×30，直径同开关高）+ 右侧「秒」字 ──
     fx_, fy_, fw_, fh_ = L["field"]
@@ -5248,6 +5390,7 @@ def _panel_render_controls(s, st):
             rr(_cx, _cy, _cw, _ch, _ch / 2.0, fill=P_SEG_HOVER, outline=None, width=1.0)
         T(_cx + _cw / 2.0, _cy + _ch / 2.0 + 0.3, _lab, _ft_seg,
           P_ACC_INK if _on else P_SEG_INK, "mm")
+    _pump_keepalive()
 
     # 「修改弹窗颜色」右侧：与果冻开关完全同尺寸的胶囊（52×30）
     #   beta8 起由「整条彩虹渐变条」改为开关语义：关闭态灰轨道 + 左侧色块旋钮（= 当前弹窗
@@ -5332,6 +5475,7 @@ def _panel_render_controls(s, st):
         # 常态也一起自适应，否则切到浅色主题时常态就已经看不清了。
         _b_ink = _foot_ink_for(P_FOOT_FILL, P_FOOT_FILL_HOT, _pbg, _hot)
         T(_bx + _bw / 2.0, _by + _bh / 2.0 + 0.4, _txt, ft_foot, _b_ink, "mm")
+    _pump_keepalive()
 
     # ── 气泡层（悬停行标签满 100ms 后显示；v0.3.5-beta2 只剩「微信自动登录」行）──
     if st.get("label_hover"):
@@ -5371,13 +5515,19 @@ def _panel_render_controls(s, st):
         # beta7：PIL 的 ImageDraw 画 RGBA 图是「直接写像素」，不做 alpha 混合 ——
         #   写 (255,255,255,30) 等于把该处 alpha 覆盖成 30，高光条就成了透明洞，
         #   鼠标一悬停直接透视到下层窗口。菜单内所有半透明色一律预混成不透明实色。
-        _MBG = (23, 25, 29)
+        # v0.3.7：底色 / 叠加色 / 当前值字色改为主题常量（浅色主题下原写死深底 +
+        #   深墨字会不可读）。深色主题取值与改前逐像素相同。
+        _MBG = tuple(P_DUR_MENU_BG)
 
-        def _mblend(alpha, c=(255, 255, 255)):
-            """把 c 按 alpha(0~255) 预混到菜单底色上，返回 alpha=255 的不透明实色。"""
-            return (int(round(_MBG[0] + (c[0] - _MBG[0]) * alpha / 255.0)),
-                    int(round(_MBG[1] + (c[1] - _MBG[1]) * alpha / 255.0)),
-                    int(round(_MBG[2] + (c[2] - _MBG[2]) * alpha / 255.0)), 255)
+        def _mblend(alpha, c=None):
+            """把 c 按 alpha(0~255) 预混到菜单底色上，返回 alpha=255 的不透明实色。
+
+            c 缺省取主题叠加色：深色为白（提亮），浅色为黑（压暗）。
+            """
+            cc = tuple(P_DUR_MENU_HI) if c is None else c
+            return (int(round(_MBG[0] + (cc[0] - _MBG[0]) * alpha / 255.0)),
+                    int(round(_MBG[1] + (cc[1] - _MBG[1]) * alpha / 255.0)),
+                    int(round(_MBG[2] + (cc[2] - _MBG[2]) * alpha / 255.0)), 255)
 
         mrr(0, 0, mw_, mh_, P_DUR_MENU_R, fill=_MBG + (255,),
             outline=_mblend(62), width=1.0)
@@ -5394,7 +5544,8 @@ def _panel_render_controls(s, st):
                 mrr(4, _iy + 2.5, 2.5, P_DUR_ITEM_H - 5, 1.25, fill=P_ACC)
             md.text((mpx(mw_ / 2.0 + 1.5), mpx(_iy + P_DUR_ITEM_H / 2.0)),
                     "%d" % _sec, font=ft_menu,
-                    fill=P_ACC if _is_cur else P_CREAM, anchor="mm")
+                    fill=P_DUR_MENU_CUR if _is_cur else P_CREAM, anchor="mm")
+        _pump_keepalive()
         # beta5：只保留纯位移滑入（10 逻辑像素，y 向），透明度恒为 1、不做高度裁剪——
         # 位移不会产生任何「透出下层」的观感，这才是去掉透视、又保留一点动态感的做法。
         _sy = (1.0 - _mp) * 10.0
@@ -7621,7 +7772,8 @@ class _ColorPickerDialog(object):
         """
         try:
             _show_toast(self.root, "WeChatNotifier", u"\u8fd9\u662f\u4e00\u6761\u6d4b\u8bd5\u5f39\u7a97",
-                        color=self._rgb())
+                        color=self._rgb(),
+                        alpha=int(round(self.op * 255.0 / 100.0)))
             log("[面板] 测试弹窗已弹出（#" + str(self.hex_txt)
                 + " / 透明度 " + str(self.op) + "）")
         except Exception as ex:
