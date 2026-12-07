@@ -40,3 +40,6 @@ tools/mirror_candidates.txt
 .idea/
 *.swp
 *.swo
+
+# 安装包只走 Release 资产，不入库（本地保留）
+release/*.exe
