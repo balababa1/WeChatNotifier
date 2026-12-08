@@ -2,7 +2,7 @@
 ; AppId 一经发布必须永远固定，改动会导致覆盖安装识别不到旧路径，变成装出两份
 
 #define MyAppName "WeChatNotifier"
-#define MyAppVersion "0.3.8"
+#define MyAppVersion "0.3.9"
 #define MyAppExeName "WeChatNotifier.exe"
 #define MyAppPublisher "balababa1"
 #define SrcDir "dist\WeChatNotifier"
@@ -38,10 +38,13 @@ ShowLanguageDialog=no
 ; 「以下应用程序正在使用将被安装程序更新的文件」，要求用户在
 ; 「自动关闭应用程序 / 不要关闭应用程序」之间二选一 —— 用户把覆盖安装视为
 ; 默认同意，这页纯属打扰，默认项选错还会装成「exe 换新、_internal 仍旧」。
-; 关闭 RM 后该页彻底消失；停旧进程全部交给 [Code] 段的自定义静默强杀：
-; 按 QueryNotifierProcs 枚举到的真实 PID 逐个 taskkill /F /T，
-; 不弹窗、不询问、不等用户手动处理。
-; RestartApplications 保持 no：重启时机统一由 [Run] 的 ShouldAutoStart 控制。
+; 关闭 RM 后该页彻底消失；停旧进程全部交给 [Code] 段的自定义静默强杀。
+; 0.3.8 起一律不用 taskkill 的 /T（树杀）：自动更新时本安装器就是被更新的那个
+; WeChatNotifier.exe 的子进程，/T 会连自己一起结束 —— 表现为日志停在
+; 「已发起 taskkill …RC=259」（STILL_ACTIVE），exe 与 _internal 一个字节都没换，
+; 用户侧看到的就是「更新失败、什么都没发生」。只杀目标 PID/映像名，不动子树。
+; RestartApplications 保持 no：重启时机统一由 [Code] 段 ssDone 的 ShouldAutoStart 控制
+; （0.3.8 起不再用 [Run] postinstall，理由见 [Run] 段注释）。
 CloseApplications=no
 RestartApplications=no
 ; 安装日志写到 %TEMP%\Setup Log*.txt，便于事后核对停进程与删除各步的实际结果
@@ -85,7 +88,7 @@ Type: filesandordirs; Name: "{app}\_internal\_tcl_data\msgs"
 ; 不带 restartreplace：该标志会让复制失败的文件登记为「重启后替换」，
 ; 表面安装成功、实际版本没换，属于最难排查的一种假成功。
 ; 旧实例已在 CurStepChanged(ssInstall) 里被静默强杀干净，文件必然可写，
-; 万一仍被占用就如实报错中止，不掩盖问题。
+; 万一仍被占用就如实报错中止，不掩盖问题。（0.3.8：强杀不再用 /T，见 [Setup] 段说明）
 Source: "{#SrcDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; 运行依赖（含 _internal\data 内的图标与提示音等资源）
 ; 注意：此处只打包 _internal 子树，顶层的 data\ 是用户配置目录，绝不进安装包
@@ -172,6 +175,30 @@ begin
   Result := (not WizardSilent) or (ExpandConstant('{param:AUTOSTART|0}') = '1');
 end;
 
+{ 是否创建桌面快捷方式：默认不建（0）。
+  自动更新固定走 /VERYSILENT，向导页根本不显示，完成页复选框永远不会出现，
+  于是旧实现「默认不建」在自动更新链路是天然成立的 —— 但那也意味着静默安装
+  永远没有选择权。0.3.8 起把它变成显式开关：
+    - 交互安装：完成页复选框，默认不勾，用户想要自己勾；
+    - 静默安装：只有命令行带 /DESKTOPICON=1 才建，不带就一个图标都不落桌面。
+  这样「默认不建」是代码保证的行为，而不是靠向导页不显示这种副作用。 }
+function WantDesktopIcon(): Boolean;
+begin
+  Result := ExpandConstant('{param:DESKTOPICON|0}') = '1';
+end;
+
+{ 是否由主程序的自动更新流程拉起：主程序 _spawn_updater_installer 固定带 /UPDATING=1。
+  这是安装器分辨「谁把我拉起来的」的唯一依据，两条路径的停旧进程策略完全不同：
+    - 自动更新：被更新的旧实例在拉起安装器后立刻 os._exit(0)，互斥体与 exe 句柄
+      一两百毫秒内必然释放，所以只需 1 秒兜底；而且 /VERYSILENT 下 WizardForm 为 nil，
+      没有任何窗口可见，写文案也没有观察者。
+    - 手工双击：旧实例在托盘常驻、不会自己退，旧实现等满 15 秒纯属白等，
+      用户看到的就是「点了安装卡十几秒」。这条路径等待上限为 0，直接进 ssInstall 强杀。 }
+function IsAutoUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATING|0}') = '1';
+end;
+
 const
   { 程序内部 MUTEX_NAME 与此一致；Global\ 需要创建全局命名空间的权限，
     普通用户态下可能创建在会话命名空间，所以两种都查一遍。
@@ -181,6 +208,11 @@ const
   { 程序退出轮询间隔 2000ms，留足余量等它落盘（12s = 6 个轮询周期） }
   WaitTotalMs     = 12000;
   WaitSliceMs     = 250;
+  { 0.3.9：安装前等旧实例自己退出，上限按「谁拉起的」分两条路径，不再一律 15s。
+    自动更新：旧实例已主动 os._exit，1s 只是兜底（实测 120ms 内即释放）。
+    手工双击：旧实例常驻托盘不会自退，等待上限 0，直接转 ssInstall 强杀。 }
+  PreInstallWaitAutoMs   = 1000;
+  PreInstallWaitManualMs = 0;
   { 强杀后最多重试 3 轮，每轮杀完再等 4s 让 mutex 释放 }
   KillRounds      = 3;
   KillWaitMs      = 4000;
@@ -202,6 +234,12 @@ var
   EarlyProbeFound: Boolean;
   { 停进程等待期间是否接管安装页的 StatusLabel / ProgressGauge }
   KillProgressActive: Boolean;
+  { 0.3.9：等待文案同时写到窗口标题栏。原因见 BeginKillProgress 的注释：
+    「正在准备安装」页的 StatusLabel 会被 Inno 自己的准备文案覆盖，
+    标题栏是这页唯一能稳定显示自定义文字的位置 }
+  KillCaptionBase: String;
+  KillOriginalCaption: String;
+  KillCaptionSaved: Boolean;
 
 { 0.3.7 起：安装器启动阶段只探测、只记日志，不做任何终止动作。
   用户在向导第一页之前双击安装包，可能只是想看看版本然后取消安装；
@@ -235,7 +273,7 @@ begin
   DesktopShortcutCheck.Width := WizardForm.FinishedPage.Width - ScaleX(16);
   DesktopShortcutCheck.Height := ScaleY(17);
   DesktopShortcutCheck.Caption := '在桌面创建快捷方式';
-  DesktopShortcutCheck.Checked := False;
+  DesktopShortcutCheck.Checked := WantDesktopIcon();
   { 完成页原有的「立即启动」复选框往下让位，避免和上面的复选框重叠 }
   WizardForm.RunList.Top := DesktopShortcutCheck.Top + DesktopShortcutCheck.Height + ScaleY(14);
 end;
@@ -668,7 +706,8 @@ end;
   只要运行实例不叫这个名（源码模式是 pythonw.exe、或用户改过 exe 名）就一个都杀不到。
   现在改为：
     1) 用 QueryNotifierProcs 枚举（进程名匹配 + 命令行含 wechat_notifier.py 双条件）；
-    2) taskkill /F /T /PID 逐个杀，/T 连子进程一起，避免 python 拉起的子进程残留；
+    2) taskkill /F /PID 逐个杀，不树杀子进程（0.3.8 起去掉 /T，理由见 [Setup] 段：
+       自动更新时安装器本身是目标进程的子进程，/T 会连带把自己结束）；
     3) 每轮杀完等 KillWaitMs 让互斥体句柄真正释放，最多 KillRounds 轮。
   仍然不用 -Name 通配：安装器自身进程名以 WeChatNotifier 开头，通配会把自己杀穿，
   表现为安装以 -1 静默退出、无任何提示。 }
@@ -692,7 +731,7 @@ begin
       if Line = '' then Continue;
       PidStr := Trim(ParseField(Line, 1));
       if PidStr = '' then Continue;
-      if Exec(TaskKill, '/F /T /PID ' + PidStr, '', SW_HIDE, ewWaitUntilTerminated, RC) then
+      if Exec(TaskKill, '/F /PID ' + PidStr, '', SW_HIDE, ewWaitUntilTerminated, RC) then
       begin
         Killed := Killed + 1;
         Log('WeChatNotifier: 强杀 PID ' + PidStr + ' rc=' + IntToStr(RC));
@@ -726,12 +765,31 @@ end;
   ProgressGauge.Position，并把 StatusLabel 换成本动作的文案，让等待表现为进度推进。
   只用 WizardForm 上已存在的两个控件做纯属性赋值，不做任何字符串解析或时间取值，
   每个分片后调一次 WizardForm.Update 立即重绘（Inno 脚本不支持 Application.ProcessMessages，
-  Update 会同步处理挂起的重绘消息，效果等同）。 }
+  Update 会同步处理挂起的重绘消息，效果等同）。
+
+  0.3.9 修正：实测「正在准备安装」页上 StatusLabel 写完会被 Inno 自己的准备文案
+  立刻覆盖（两次覆盖安装实测 15.7s 内画面像素差分仅 0~26，肉眼无任何字），
+  所以在窗口标题栏也写同一句话 —— 标题栏不被该页文案刷新影响，
+  任务栏悬停与 Alt+Tab 都能看出安装器在工作。EndKillProgress 会恢复原标题。 }
+procedure SetKillText(const Text: String);
+begin
+  KillCaptionBase := Text;
+  if WizardForm = nil then Exit;
+  if not KillCaptionSaved then
+  begin
+    KillOriginalCaption := WizardForm.Caption;
+    KillCaptionSaved := True;
+  end;
+  WizardForm.Caption := Text;
+  WizardForm.StatusLabel.Caption := Text;
+  WizardForm.Update;
+end;
+
 procedure BeginKillProgress(const Text: String);
 begin
-  if WizardForm = nil then Exit;
   KillProgressActive := True;
-  WizardForm.StatusLabel.Caption := Text;
+  if WizardForm = nil then Exit;
+  SetKillText(Text);
   WizardForm.ProgressGauge.Min := 0;
   WizardForm.ProgressGauge.Max := KillPollCapMs;
   WizardForm.ProgressGauge.Position := 0;
@@ -758,13 +816,22 @@ begin
   WizardForm.ProgressGauge.Min := 0;
   WizardForm.ProgressGauge.Max := 100;
   WizardForm.ProgressGauge.Position := 0;
+  if KillCaptionSaved then
+  begin
+    WizardForm.Caption := KillOriginalCaption;
+    KillCaptionSaved := False;
+  end;
+  WizardForm.Update;
 end;
 
 { 安装路径专用的无条件静默强杀（最简实现，只调用实战验证过的接口）。
    覆盖安装被用户视为默认同意，这里不写退出标记、不等优雅退出、不弹任何询问框：
-     - taskkill /F /IM WeChatNotifier.exe /T 用 ewNoWait 发起，立刻返回不阻塞；
+     - taskkill /F /IM WeChatNotifier.exe 用 ewNoWait 发起，立刻返回不阻塞；
        按映像名精确命中安装态实例（安装器自己是 WeChatNotifier_Setup_vXXX.exe，
-       与目标名不同，不会被自己杀穿），/T 连子进程一起结束，避免子进程继续占着 _internal。
+       与目标名不同，不会被自己杀穿）。
+       0.3.8 起不带 /T：自动更新时本安装器是被更新的 WeChatNotifier.exe 拉起来的
+       子进程，树杀会把安装器自己一起结束 —— 这正是 0.3.7 覆盖升级「进程被杀、
+       文件没换、日志无收尾」的根因。不带 /T 只结束目标进程本身，安装器活着继续装。
      - 发完之后按 KillPollMs（120ms）粒度轮询 CheckForMutexes，上限 KillPollCapMs（1500ms），
        互斥体一释放就返回 True。
      - 只有互斥体仍被占用才回落慢通道 QueryNotifierProcs 按 PID 精确强杀兜底
@@ -791,8 +858,10 @@ begin
     Exit;
   end;
 
-  if Exec(TaskKill, '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewNoWait, RC) then
-    Log('WeChatNotifier[' + Phase + ']: 已发起 taskkill /F /IM {#MyAppExeName} /T，RC=' + IntToStr(RC))
+  { B改 0.3.8：绝不带 /T。自动更新时本安装器是主程序拉起的子进程，/T 树杀会把
+    安装器自己一起结束，导致「日志断在 taskkill、exe 没换、无 Log closed」的假升级 }
+  if Exec(TaskKill, '/F /IM {#MyAppExeName}', '', SW_HIDE, ewNoWait, RC) then
+    Log('WeChatNotifier[' + Phase + ']: 已发起 taskkill /F /IM {#MyAppExeName}（不带 /T），RC=' + IntToStr(RC))
   else
     Log('WeChatNotifier[' + Phase + ']: 发起 taskkill 失败，RC=' + IntToStr(RC));
 
@@ -812,14 +881,14 @@ begin
   end;
 
   Log('WeChatNotifier[' + Phase + ']: ' + IntToStr(KillPollCapMs) + 'ms 内互斥体仍被占用，回落按 PID 强杀');
-  if KillProgressActive and (WizardForm <> nil) then
-    WizardForm.StatusLabel.Caption := '正在强制结束 WeChatNotifier 的残留进程…';
+  if KillProgressActive then
+    SetKillText('正在强制结束 WeChatNotifier 的残留进程…');
   Procs := QueryNotifierProcs();
   for I := 0 to GetArrayLength(Procs) - 1 do
   begin
     PidStr := Trim(ParseField(Procs[I], 1));
     if PidStr = '' then Continue;
-    if Exec(TaskKill, '/F /T /PID ' + PidStr, '', SW_HIDE, ewWaitUntilTerminated, RC) then
+    if Exec(TaskKill, '/F /PID ' + PidStr, '', SW_HIDE, ewWaitUntilTerminated, RC) then
       Log('WeChatNotifier[' + Phase + ']: 强杀 PID ' + PidStr + ' rc=' + IntToStr(RC))
     else
       Log('WeChatNotifier[' + Phase + ']: 调用 taskkill 失败 PID ' + PidStr);
@@ -840,19 +909,59 @@ begin
   Result := not CheckForMutexes(NotifierMutex);
 end;
 
-{ 0.3.7 起 PrepareToInstall 只做一次毫秒级探测，不结束任何进程：
-   真正的停进程在紧随其后的 CurStepChanged(ssInstall) 里做——那时向导已经切到
-   安装页，StatusLabel 与 ProgressGauge 都可见，等待可以表现为进度推进。
-   这里探测只为把「进入安装前」的状态写进日志，和 ssInstall 阶段的结果对照。
-   返回空串表示永不中止安装：杀不掉时不做任何弹窗，交给安装流程自己报错。 }
+{ 0.3.7 起 PrepareToInstall 不做任何强杀，但 0.3.8 起在这里补一段「等旧实例自己退出」：
+   主程序点了「立即安装」后把安装器拉起来就 os._exit，正常几十到几百毫秒内释放
+   互斥体与 exe 句柄；旧实现（0.3.7）却要在 2.5 秒动画之后才退出，安装器进来时
+   旧实例必然还活着，只能靠 taskkill 硬来 —— 时序完全对撞。
+   现在两边都改：主程序立刻退（B改），安装器在这里先等（A补），等待期让安装页
+   进度条照常走，用户看到的是「正在结束旧版」，不是卡死。
+   0.3.9 修正：A补的 15s 上限只有自动更新路径受用，手工双击时旧实例常驻不该等，
+   因此改由 /UPDATING=1 分流（自动更新 1s 兜底 / 手工双击 0s 直接强杀）。
+   返回空串表示永不中止安装：真杀不掉也不弹窗，交给后续 ssInstall 与文件复制报错。 }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Elapsed, WaitMs: Integer;
 begin
   Result := '';
   NeedsRestart := False;
-  if CheckForMutexes(NotifierMutex) then
-    Log('WeChatNotifier[安装前探测]: 互斥体仍被占用，将在 ssInstall 阶段带进度静默结束旧进程')
-  else
+  if not CheckForMutexes(NotifierMutex) then
+  begin
     Log('WeChatNotifier[安装前探测]: 互斥体未被占用，无需停进程');
+    Exit;
+  end;
+
+  { 0.3.9：上限按拉起方分流。旧实现一律 15000ms，导致手工双击安装包时
+    用户对着「正在准备安装」干等 15 秒，而旧实例根本不会自己退出。 }
+  if IsAutoUpdate() then
+    WaitMs := PreInstallWaitAutoMs
+  else
+    WaitMs := PreInstallWaitManualMs;
+
+  if WaitMs <= 0 then
+  begin
+    Log('WeChatNotifier[安装前探测]: 手工安装且旧实例仍占用互斥体，等待上限 0，直接转入 ssInstall 强杀');
+    Exit;
+  end;
+
+  Log('WeChatNotifier[安装前探测]: 自动更新路径，等旧实例自行退出（上限 ' + IntToStr(WaitMs) + 'ms）');
+  BeginKillProgress('正在结束旧版 WeChatNotifier…');
+  try
+    Elapsed := 0;
+    while Elapsed < WaitMs do
+    begin
+      Sleep(WaitSliceMs);
+      Elapsed := Elapsed + WaitSliceMs;
+      StepKillProgress(Elapsed);
+      if not CheckForMutexes(NotifierMutex) then
+      begin
+        Log('WeChatNotifier[安装前等待]: 旧实例已自行退出，耗时 ' + IntToStr(Elapsed) + 'ms，本次升级无需强杀');
+        Exit;
+      end;
+    end;
+    Log('WeChatNotifier[安装前等待]: ' + IntToStr(WaitMs) + 'ms 内旧实例未退出，转入 ssInstall 阶段强杀');
+  finally
+    EndKillProgress();
+  end;
 end;
 
 { 用户点「安装」之后真正结束旧实例的地方。
@@ -875,11 +984,42 @@ begin
   EndKillProgress();
 end;
 
-{ ssInstall 是「文件开始复制之前」的钩子，配合 PrepareToInstall 完成停旧进程 }
+{ ssInstall 是「文件开始复制之前」的钩子，配合 PrepareToInstall 完成停旧进程；
+  ssDone 是安装收尾（文件已复制、注册表与快捷方式已落盘、向导即将进入完成页）。
+
+  0.3.8 起新版启动从 [Run] postinstall 挪到这里的 ssDone，并且三个动作全部写日志：
+    1) 桌面快捷方式（仅在静默安装且显式 /DESKTOPICON=1 时建，默认不建）；
+    2) 按 ShouldAutoStart 启动新版；
+    3) 记录 Exec 成败与 RC，让「装完没起来」这件事下次可以从安装日志里查到。 }
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  RC: Integer;
+  ExePath: String;
 begin
   if CurStep = ssInstall then
     InstallPhaseKill();
+
+  if CurStep = ssDone then
+  begin
+    if WizardSilent and WantDesktopIcon() then
+    begin
+      CreateDesktopShortcut();
+      Log('WeChatNotifier[安装收尾]: 已按 /DESKTOPICON=1 创建桌面快捷方式');
+    end
+    else
+      Log('WeChatNotifier[安装收尾]: 未创建桌面快捷方式（静默安装默认不建，需显式 /DESKTOPICON=1）');
+
+    if ShouldAutoStart() then
+    begin
+      ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+      if Exec(ExePath, '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, RC) then
+        Log('WeChatNotifier[安装收尾]: 已启动新版 ' + ExePath + '，RC=' + IntToStr(RC))
+      else
+        Log('WeChatNotifier[安装收尾]: 启动新版失败，RC=' + IntToStr(RC) + '，路径=' + ExePath);
+    end
+    else
+      Log('WeChatNotifier[安装收尾]: ShouldAutoStart=False，本次不自动启动新版');
+  end;
 end;
 
 

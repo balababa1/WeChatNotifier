@@ -43,7 +43,7 @@ WX_AS_BAK_D   = DATA_DIR / "wechat_autostart_backup_files"
 # ── 常量 ──
 # 版本号单一真源：本地测试统一用 betaN 命名（beta1、beta2…），
 # 正式发版才改回 0.3.x 数字段。beta 标签不进 exe 版本资源（见 _is_beta_tag）。
-VERSION = "0.3.8"
+VERSION = "0.3.9"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
 # 远端版本清单（按序尝试，前一个连不上/超时/内容不合法才试下一个）：
@@ -5862,6 +5862,196 @@ def _app_dir_log_path():
         return None
 
 
+UPDATE_PENDING_NAME = "update_pending.json"
+_UPDATE_PENDING_SHOWN = [False]
+
+
+def _update_pending_path():
+    """待验证标记的落盘位置：软件目录下的 update_pending.json。
+
+    跟 update.log 同目录，卸载时一并被清掉；源码运行时退回 data 目录。
+    """
+    try:
+        if getattr(sys, "frozen", False):
+            base = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            base = str(DATA_DIR)
+        if not os.path.isdir(base):
+            os.makedirs(base, exist_ok=True)
+        return os.path.join(base, UPDATE_PENDING_NAME)
+    except Exception as e:
+        _note_err("_update_pending_path", e)
+        return None
+
+
+def _ver_tuple(v):
+    """版本串归一化成可比的三段元组：0.3.8 / 0.3.8.0 / v0.3.8 都算 0.3.8。"""
+    s = str(v or "").strip().lstrip("vV")
+    out = []
+    for part in s.split("."):
+        try:
+            out.append(int(part))
+        except Exception:
+            out.append(0)
+    while len(out) < 3:
+        out.append(0)
+    return tuple(out[:3])
+
+
+def _parse_setup_version(path):
+    """从安装包文件名里抠版本号：WeChatNotifier_Setup_v0.3.8.exe → 0.3.8。"""
+    try:
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", os.path.basename(str(path)))
+        return m.group(1) if m else ""
+    except Exception as e:
+        _note_err("_parse_setup_version", e)
+        return ""
+
+
+def _read_log_tail(path, max_lines=10):
+    """取安装日志末尾若干行，作为「到底卡在哪一步」的现场证据。"""
+    try:
+        if not path or not os.path.isfile(path):
+            return []
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            lines = fh.read().splitlines()
+        tail = []
+        for ln in lines[-max_lines:]:
+            ln = ln.strip()
+            if ln:
+                tail.append(ln)
+        return tail
+    except Exception as e:
+        _note_err("_read_log_tail", e)
+        return []
+
+
+def _mark_update_pending(target_ver, setup_path):
+    """拉起安装器之前先写标记：告诉下一次启动「我曾尝试升级到 target_ver」。
+
+    有了它，才有「装没装上」这件事可判定 —— 旧版本是拉起安装器就退出，
+    进程一死就再没人关心结果，用户只能自己发现还是旧版。
+    """
+    path = _update_pending_path()
+    if not path:
+        return False
+    data = {
+        "target": str(target_ver or ""),
+        "from": str(VERSION),
+        "setup": str(setup_path or ""),
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        log("[更新] 已写下待验证标记：v%s → v%s（%s）" % (VERSION, data["target"], path))
+        return True
+    except Exception as e:
+        _note_err("_mark_update_pending", e)
+        return False
+
+
+def _read_update_pending():
+    path = _update_pending_path()
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or data.get("settled"):
+            return None
+        return data
+    except Exception as e:
+        _note_err("_read_update_pending", e)
+        return None
+
+
+def _settle_update_pending(state, info=None):
+    """把标记收尾：改写为 settled，同一份标记不会被重复提示。
+
+    不改用删除文件，是为了不给「删用户目录里的文件」留任何口子 ——
+    改写自己的标记文件既够用，也不会在权限或杀软上惹麻烦。
+    """
+    path = _update_pending_path()
+    data = {
+        "target": str((info or {}).get("target") or ""),
+        "from": str((info or {}).get("from") or ""),
+        "current": str((info or {}).get("current") or VERSION),
+        "result": str(state or ""),
+        "settled": True,
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        if not path:
+            return False
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        log("[更新] 待验证标记已收尾：%s" % data["result"])
+        return True
+    except Exception as e:
+        _note_err("_settle_update_pending", e)
+        return False
+
+
+def _resolve_update_pending():
+    """启动时核对上一次自动更新的结果。
+
+    返回 (state, info)：
+      ("ok", info)     —— 当前 VERSION 已达到标记里的目标版本，升级成功，标记收尾；
+      ("failed", info) —— 仍是旧版本，说明安装没生效；保留现场信息交给提示使用；
+      (None, None)     —— 没有未处理的标记（没走过自动更新，或已经处理过）。
+    """
+    data = _read_update_pending()
+    if not data:
+        return None, None
+    target = str(data.get("target") or "")
+    info = {
+        "from": str(data.get("from") or ""),
+        "target": target,
+        "current": str(VERSION),
+        "setup": str(data.get("setup") or ""),
+        "ts": str(data.get("ts") or ""),
+        "log_tail": _read_log_tail(_app_dir_log_path()),
+    }
+    if target and _ver_tuple(VERSION) >= _ver_tuple(target):
+        _settle_update_pending("ok", info)
+        return "ok", info
+    return "failed", info
+
+
+def _report_update_result(root=None):
+    """启动后核对上次自动更新结果；失败时给一张可见提示，且每次标记只提示一次。"""
+    if _UPDATE_PENDING_SHOWN[0]:
+        return
+    state, info = _resolve_update_pending()
+    if not state:
+        return
+    _UPDATE_PENDING_SHOWN[0] = True
+    if state == "ok":
+        log("[更新] 上次自动更新已生效：当前 v%s（目标 v%s）" % (info["current"], info["target"]))
+        return
+    log("[更新] 上次自动更新未生效：当前 v%s，目标 v%s，安装包 %s，发起时间 %s"
+        % (info["current"], info["target"], info.get("setup") or "-", info.get("ts") or "-"))
+    tail = info.get("log_tail") or []
+    for ln in tail:
+        log("[更新][安装日志] %s" % ln)
+    _settle_update_pending("failed", info)
+    if root is None:
+        return
+    last = tail[-1] if tail else "未找到安装日志 update.log"
+    if len(last) > 46:
+        last = last[:45] + "…"
+    try:
+        _UpdateDialog(root, "更新失败",
+                      "仍是 v%s，目标是 v%s" % (info["current"], info["target"]),
+                      "安装日志末尾：" + last,
+                      (("打开安装包路径",
+                        lambda: (_open_dir(info.get("setup") or _update_temp_dir()), True)[1], False),),
+                      life_ms=30000, close_btn=True)
+    except Exception as e:
+        _note_err("_report_update_result", e)
+
+
 def _spawn_updater_installer(setup_path):
     """直接拉起安装包：不阻塞、不预先等旧进程退出，停旧进程交给安装器的 PrepareToInstall。
 
@@ -5876,7 +6066,11 @@ def _spawn_updater_installer(setup_path):
         # 安装日志落到软件目录内（卸载时一并清除），不再散落到运行安装包的位置。
         # Inno 的 /LOG 不认引号包裹的含空格路径，所以用「相对文件名 + 工作目录」
         # 把日志锚定到软件目录，路径带空格也不会断参。
-        args = [exe, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOSTART=1"]
+        # /UPDATING=1 是给安装器区分「自动更新」与「手工双击」的唯一标记：
+        # 自动更新时旧实例已被本进程 os._exit 掉，安装器只需 1 秒兜底；
+        # 手工双击时旧实例常驻托盘不会自己退，等它等于白等，安装器直接转强杀。
+        args = [exe, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOSTART=1",
+                "/DESKTOPICON=0", "/UPDATING=1"]
         log_path = _app_dir_log_path()
         work_dir = None
         if log_path:
@@ -9710,59 +9904,55 @@ class _ControlPanel(object):
         threading.Thread(target=work, daemon=True).start()
 
     def _install_now(self, path):
-        """点「立即安装」：直接拉起安装器，界面用三点轮换取代表在运行，随后退出让安装器接手。"""
+        """点「立即安装」：写待验证标记 → 拉起安装器 → 立刻退出本进程。
+
+        0.3.7 的老做法是拉起安装器后播 2.5 秒三点动画再退，等于把「安装器开始复制
+        文件」和「旧实例还活着」摆在同一时刻：安装器只能 taskkill /T 硬来，而 /T 会把它
+        自己的子进程一起带走（RC=259），安装流程当场断掉，文件一个字节都没写进去。
+        0.3.8 反过来：先把「我要升级到 x.y.z」写进 update_pending.json，再拉安装器，
+        然后 os._exit 立刻放掉互斥体、exe 句柄和 _internal 目录，安装器侧
+        PrepareToInstall 会等我们退出，复制阶段不会被占用，也不会再走到强杀。
+        装没装上由下次启动读标记判定，失败会弹卡并给出安装日志末尾。
+        """
         log("[更新] 开始安装：%s" % path)
+        target = _parse_setup_version(path) or ""
+        if not target:
+            log("[更新] 警告：安装包文件名里没解析出版本号，待验证标记的目标版本为空")
+        _mark_update_pending(target, path)
         if not _spawn_updater_installer(path):
-            # 给一个「打开安装包路径」按钮 —— 用户看不到包在哪，
-            # 光一句「请手动运行」等于让人自己翻 %TEMP%。按钮只负责打开目录，
-            # 点完窗口立即关闭（_on_press 先 close 再落动作），关不关包由用户自己看。
             _upd_dir = _update_temp_dir()
-            _UpdateDialog(self.root, "无法开始安装", "安装包路径异常或已被删除",
-                          "请手动运行：%s" % os.path.basename(str(path)),
-                          (("打开安装包路径", lambda d=_upd_dir: _open_dir(d), True),),
-                          life_ms=15000, close_btn=False)
-            return
-        # 安装器已在跑，耗时不可预知：不做进度条，只用「.」「..」「...」轮换表示仍在运行
-        try:
-            dlg = _UpdateProgressDialog(self.root, "正在安装.", "安装器已启动",
-                                        "程序即将自动退出", frac=0.0, show_bar=False)
-            state = {"i": 0}
-
-            def _tick():
-                state["i"] = (state["i"] + 1) % 3
-                try:
-                    dlg.set(title="正在安装" + "." * (state["i"] + 1))
-                except Exception as e:
-                    _note_err("_ControlPanel._install_now.tick", e)
-
-            def _step(left):
-                if left <= 0:
-                    try:
-                        dlg.close()
-                    except Exception:
-                        pass
-                    try:
-                        self._quit_all()
-                    except Exception as e:
-                        _note_err("_ControlPanel._install_now.quit", e)
-                    return
-                _tick()
-                try:
-                    self.root.after(420, lambda: _step(left - 1))
-                except Exception as e:
-                    _note_err("_ControlPanel._install_now.after", e)
-                    try:
-                        self._quit_all()
-                    except Exception as e2:
-                        _note_err("_ControlPanel._install_now.quit", e2)
-
-            _step(6)   # 6 帧 × 420ms ≈ 2.5 秒，三点至少转过两圈
-        except Exception as e:
-            _note_err("_ControlPanel._install_now.hint", e)
             try:
-                self._quit_all()
-            except Exception as e2:
-                _note_err("_ControlPanel._install_now.quit", e2)
+                _UpdateDialog(self.root, "无法开始安装",
+                              "安装包路径异常或已被删除",
+                              "可以打开目录后手动运行安装包",
+                              (("打开安装包路径", lambda: (_open_dir(_upd_dir), True)[1], True),
+                               ("知道了", "", False)),
+                              life_ms=15000, close_btn=False)
+            except Exception as e:
+                _note_err("_ControlPanel._install_now.hint", e)
+            return
+
+        log("[更新] 安装器已拉起，主程序立即退出（不再等待动画），先收托盘与钩子")
+        for attr in ("tray", "_tray", "tray_icon"):
+            obj = getattr(self, attr, None)
+            if obj is not None and hasattr(obj, "stop"):
+                try:
+                    obj.stop()
+                except Exception as e:
+                    _note_err("_ControlPanel._install_now.tray", e)
+                break
+        rec = getattr(self, "_rec", None)
+        if rec is not None:
+            try:
+                rec.stop()
+            except Exception as e:
+                _note_err("_ControlPanel._install_now.rec", e)
+        log("[更新] 主程序退出，交由安装器覆盖安装")
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        os._exit(0)
 
     def _ask_quit(self):
         """v0.3.5beta5：点关机圆钮先弹确认卡。
@@ -9976,6 +10166,11 @@ def run_panel():
     root.title("WeChatNotifierPanelHost")
     try:
         _ControlPanel(root)
+        # 0.3.8 失败可见：装完首次启动核对上次自动更新结果，没装上就弹卡说明
+        try:
+            root.after(1500, lambda: _report_update_result(root))
+        except Exception as e:
+            _note_err("run_panel.report_update_result", e)
     except Exception as e:
         _note_err("run_panel.build", e)
         try:
@@ -10847,6 +11042,11 @@ def run_background(show_panel=False, want_hint=False):
         if p is None:
             try:
                 p = _ControlPanel(root, embedded=True, exit_cb=_exit_from_panel)
+                # 0.3.8 失败可见：后台进程启动后同样核对上一次自动更新结果
+                try:
+                    root.after(1500, lambda: _report_update_result(root))
+                except Exception as e:
+                    _note_err("run_background.report_update_result", e)
                 _panel_host[0] = p
                 log("[面板] 已创建内嵌面板（单进程）")
             except Exception as e:

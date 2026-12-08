@@ -1,12 +1,12 @@
 {
-  "version": "0.3.8",
+  "version": "0.3.9",
   "installers": [
-    "https://gitee.com/bulibenben/WeChatNotifier/releases/download/v0.3.8/WeChatNotifier_Setup_v0.3.8.exe",
-    "https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.8/WeChatNotifier_Setup_v0.3.8.exe"
+    "https://gitee.com/bulibenben/WeChatNotifier/releases/download/v0.3.9/WeChatNotifier_Setup_v0.3.9.exe",
+    "https://github.com/balababa1/WeChatNotifier/releases/download/v0.3.9/WeChatNotifier_Setup_v0.3.9.exe"
   ],
-  "installer": "https://gitee.com/bulibenben/WeChatNotifier/releases/download/v0.3.8/WeChatNotifier_Setup_v0.3.8.exe",
-  "sha256": "58fa724ec77fab9f460402a38b6505c95813df8da6a81d414fb1b527dcfc191f",
-  "size": 11833074,
+  "installer": "https://gitee.com/bulibenben/WeChatNotifier/releases/download/v0.3.9/WeChatNotifier_Setup_v0.3.9.exe",
+  "sha256": "10c7665176a9135958b654730c13352dee268dfa2391c4525d2c06bd0e962b05",
+  "size": 11835617,
   "url": "https://pan.quark.cn/s/14de3441a9de",
   "github": "https://github.com/balababa1/WeChatNotifier"
 }
