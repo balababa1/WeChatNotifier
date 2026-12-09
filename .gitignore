@@ -43,3 +43,7 @@ tools/mirror_candidates.txt
 
 # 安装包只走 Release 资产，不入库（本地保留）
 release/*.exe
+
+# 本地备份与临时产物（不上传）
+backup/
+output/

@@ -43,7 +43,7 @@ WX_AS_BAK_D   = DATA_DIR / "wechat_autostart_backup_files"
 # ── 常量 ──
 # 版本号单一真源：本地测试统一用 betaN 命名（beta1、beta2…），
 # 正式发版才改回 0.3.x 数字段。beta 标签不进 exe 版本资源（见 _is_beta_tag）。
-VERSION = "0.3.9"
+VERSION = "0.3.10"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
 # 远端版本清单（按序尝试，前一个连不上/超时/内容不合法才试下一个）：
@@ -88,6 +88,40 @@ PANEL_MUTEX_NAME  = "Global\\WeChatNotifier_Panel_v1"   # 面板单实例互斥�
 #           不再派生 --panel 子进程；点面板「×」只隐藏面板，点「退出通知器」才真退出。
 #   False → 回退到旧的双进程（--panel 子进程 + --background 后台）。
 PANEL_SINGLE_PROCESS = True
+
+# ── 方案 F：关闭面板后延迟释放工作集 ──
+_trim_pending = False  # 同一时刻最多一个待执行的裁剪定时器
+
+
+def _trim_set_workingset():
+    """异步裁剪当前进程工作集（方案 F）。
+
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), -1, -1, 0) 会把工作集整页
+    换出，隐藏面板后常驻内存立即回落。必须显式声明 argtypes / restype：默认
+    c_int 会把 64 位句柄截断、并把没传的 dwFlags 变成未定义的垃圾值，调用直
+    接失败（GetLastError = 87 ERROR_INVALID_PARAMETER），裁剪等于没做。
+    """
+    global _trim_pending
+    try:
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.GetCurrentProcess.restype = ctypes.c_void_p
+        _k32.GetCurrentProcess.argtypes = ()
+        _k32.SetProcessWorkingSetSizeEx.restype = ctypes.c_int
+        _k32.SetProcessWorkingSetSizeEx.argtypes = (ctypes.c_void_p, ctypes.c_size_t,
+                                                    ctypes.c_size_t, ctypes.c_uint32)
+        _k32.SetProcessWorkingSetSize.restype = ctypes.c_int
+        _k32.SetProcessWorkingSetSize.argtypes = (ctypes.c_void_p, ctypes.c_size_t,
+                                                  ctypes.c_size_t)
+        _empty = ctypes.c_size_t(-1).value      # (SIZE_T)-1 = 整页换出
+        _h = ctypes.c_void_p(_k32.GetCurrentProcess())
+        if not _k32.SetProcessWorkingSetSizeEx(_h, _empty, _empty, 0):
+            _k32.SetProcessWorkingSetSize(_h, _empty, _empty)   # 老系统兜底
+    except Exception:
+        pass
+    finally:
+        _trim_pending = False
+
+
 TRAY_WIN_CLASS    = "WeChatNotifierTrayWnd"  # 托盘回调用的隐藏窗口类名
 TRAY_WIN_TITLE    = "WeChatNotifierTray"
 TRAY_ICO_NAME     = "wechat_new.ico"         # v0.3.0 修复④：托盘图标改用该成品 ico
@@ -208,7 +242,7 @@ def _rotate_log():
 # v0.3.5c：debug.log 整条通路停用 —— 用户只要「出问题时能查」，不需要行为流水。
 #   ① 弹窗成功不再记录（原先记消息正文，既有隐私成本又纯属流水）；
 #   ② 弹窗失败改走 _note_err 落 error.log（那是真正的功能不可用事件）；
-#   ③ [定位] 的完整探测过程仍在 data\diag.log（_rec 独立落盘，不经过本函数）；
+#   ③ [定位] 的完整探测过程只留内存 _db_probe_report，不再落盘（v0.3.10 起 diag.log 停用）；
 #   ④ 保留常量而不删函数：169 处调用点无需改动，以后要临时恢复某类记录，
 #      往里加前缀即可；空前缀下 startswith(()) 恒为 False，等价于全部丢弃。
 _LOG_KEEP_PREFIX = ()
@@ -3185,10 +3219,53 @@ def read_sessions(hwnd=0):
 #   值 != 1  → 该字节写 1 并回读确认，再走原有抓取流程
 # 判定跑在后台线程（首次无缓存要扫 Weixin.dll 的 200MB），绝不占住 Tk 主循环；
 # 只改运行中进程的 1 个字节，微信重启后 PID 变化会重新判定一次。
-_uia_gate = {}            # pid -> {state, value, rva, dll, msg, ts, tree_ready, confirmed}
+_uia_gate = {}            # pid -> {state, value, rva, dll, msg, ts, checked_ts,
+                          #         tree_ready, confirmed, rechecking, rechecking_ts}
 _uia_gate_lock = threading.Lock()
 _UIA_GATE_RETRY = 3600.0  # 判定失败后同一 PID 的重试冷却（秒）
 _UIA_GATE_RETRYABLE = ("failed", "no_gate", "no_proc")
+# ── v0.3.6 自愈复核 ──
+# 背景：微信被风控强制下线后重新扫码，Weixin.exe 进程不死、PID 与主窗口句柄都不变，
+# 但它会把 QAccessible 的 active byte 复位成 0。旧逻辑里 already/patched 属于
+# “一次性终态”，判过就永不回头看，于是控件树读不到、通知全停，只能手动重启通知器。
+# v0.3.9 改动：成功态不再有任何主动复核。
+#   旧 A（每 60s 周期复核）与 B1（文件事件唤醒时复核）已删除——它们的触发条件是"扫得到"，
+#   也就是功能正常的时刻，纯属多余开销（实测每 60s 命中一次，只产出日志噪声与无谓 UIA 读）。
+#   现在复核只由失败态驱动：连续扫不到会话的第 5/10/15 轮各 force 一次，
+#   用来兜住"微信被风控重登、gate 字节被复位"这类只在读不到控件树时才暴露的情况。
+#   下面两个常量已无调用方，保留仅作回滚记录。
+_UIA_GATE_RECHECK = 60.0        # 【已停用】旧 A 周期复核间隔（秒）
+_UIA_GATE_RECHECK_MIN_GAP = 10.0  # 【已停用】旧 B1 事件复核最小间隔（防抖，秒）
+
+
+def _wd_log(msg, force=False):
+    """v0.3.9c：error.log 只收「兜底都没兜住」的结论。
+
+    唯一调用方：_reloc_apply 的失败分支——连续 5 轮轻扫扫不到、后台完整深扫
+    （skip_cache=True，多目录名 / 每盘独立预算 / 分盘并行）依然找不到 db_storage。
+    除此之外一律不写 error.log：启动建好监听、轻扫扫到、进入深扫、深扫命中并重建
+    监听，全部属于正常运行路径，只进 logd（正式版静默），不留任何记录。
+
+    为什么不走 logd：深扫失败是真故障，正式版 DEBUG_LOG=False 会被吞掉。
+    为什么不走 _note_err：那是异常签名，这里是结论，不是故障栈。
+    force=True 绕开限频：结论一次故障周期只出现一次，不能被限频吞掉。
+    """
+    global _WD_LAST_LOG
+    now = time.time()
+    if not force and now - _WD_LAST_LOG < 60.0:
+        return
+    _WD_LAST_LOG = now
+    try:
+        with open(ERROR_LOG, "a", encoding="utf-8", errors="ignore") as f:
+            f.write("%s  [库定位] %s\r\n"
+                    % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+_WD_LAST_LOG = 0.0
+_UIA_GATE_RECHECK_TIMEOUT = 30.0  # 单次复核最长容忍时间，超时视为线程已死可重来
+_UIA_GATE_STABLE = ("already", "patched", "skipped")   # 需要复核的终态
 
 
 def _wechat_pid_of(hwnd):
@@ -3203,30 +3280,101 @@ def _wechat_pid_of(hwnd):
         return 0
 
 
-def _kick_uia_gate(hwnd, tree_ready=False):
-    """非阻塞入口：同一微信 PID 只判定一次，失败项按冷却重试。"""
+def _kick_uia_gate(hwnd, tree_ready=False, force=False):
+    """非阻塞入口：同一微信 PID 只做一次完整判定，失败项按冷却重试，
+    已生效项只有 force=True（连续扫不到会话）时才做轻量复核。
+
+    force=True    无条件复核（控件树读不到、连续扫不到时验一次）
+    注意：v0.3.9 起删掉了 recheck 形参——成功态一律不主动复核。
+    """
     pid = _wechat_pid_of(hwnd)
     if not pid:
         return
-    spawn = False
+    spawn = spawn_recheck = False
+    now = time.time()
     with _uia_gate_lock:
+        # 记录表按 PID 归档，微信重启会留旧条目；超过 4 条就把别的 PID 清掉
+        if len(_uia_gate) > 4:
+            for _p in [p for p in _uia_gate if p != pid]:
+                _uia_gate.pop(_p, None)
         rec = _uia_gate.get(pid)
         if rec is None:
             _uia_gate[pid] = {"state": "pending", "value": None, "rva": None,
-                              "dll": "", "msg": "", "ts": time.time(),
-                              "tree_ready": bool(tree_ready), "confirmed": False}
+                              "dll": "", "msg": "", "ts": now, "checked_ts": 0.0,
+                              "tree_ready": bool(tree_ready), "confirmed": False,
+                              "rechecking": False, "rechecking_ts": 0.0}
             spawn = True
         else:
             if tree_ready:
                 rec["tree_ready"] = True
-            if rec.get("state") == "pending":
+            state = rec.get("state")
+            if state == "pending":
                 return
-            if (rec.get("state") in _UIA_GATE_RETRYABLE
-                    and time.time() - rec.get("ts", 0) > _UIA_GATE_RETRY):
-                rec.update({"state": "pending", "ts": time.time()})
+            if rec.get("rechecking"):
+                if now - rec.get("rechecking_ts", 0) < _UIA_GATE_RECHECK_TIMEOUT:
+                    return          # 复核线程还在跑
+                rec["rechecking"] = False
+            if (state in _UIA_GATE_RETRYABLE
+                    and now - rec.get("ts", 0) > _UIA_GATE_RETRY):
+                rec.update({"state": "pending", "ts": now})
                 spawn = True
+            elif state in _UIA_GATE_STABLE:
+                # v0.3.9：成功态只有 force 才复核。每轮例行的 _kick_uia_gate(hwnd)
+                # 走到这里直接空过，不做任何 UIA 读取——"扫得到也复核"的路径到此彻底断开。
+                if force:
+                    rec["rechecking"] = True
+                    rec["rechecking_ts"] = now
+                    spawn_recheck = True
     if spawn:
         threading.Thread(target=_uia_gate_worker, args=(pid,), daemon=True).start()
+    elif spawn_recheck:
+        threading.Thread(target=_uia_gate_recheck_worker, args=(pid,), daemon=True).start()
+
+
+def _uia_gate_recheck_worker(pid):
+    """后台线程：快路径读一次 gate 字节。值不为 1 说明微信把它复位了，打回 pending 重写。"""
+    res = {"state": "unknown", "value": None, "rva": None, "dll": "", "msg": ""}
+    try:
+        import wechat_uia
+        res = wechat_uia.peek_gate(pid)
+    except Exception as e:
+        _note_err("_uia_gate_recheck_worker", e)
+        res["msg"] = repr(e)
+
+    st = res.get("state")
+    rework = st in ("off", "unknown")
+    if rework:
+        with _uia_gate_lock:
+            rec = _uia_gate.get(pid)
+            if rec is not None:
+                prev = rec.get("state")
+                # tree_ready 必须清掉：否则 check_and_activate 会照着“控件树已可用”
+                # 直接返回 skipped，一个字节都不碰，复核就成了空转。
+                rec.update({"state": "pending", "ts": time.time(),
+                            "rechecking": False, "tree_ready": False,
+                            "prev_state": prev})
+        if st == "off":
+            log("[UIA] 复核发现 gate 已被复位（值=%s，疑似风控重登），重新写入"
+                % res.get("value"))
+        threading.Thread(target=_uia_gate_worker, args=(pid,), daemon=True).start()
+        return
+
+    with _uia_gate_lock:
+        rec = _uia_gate.get(pid)
+        if rec is None:
+            return
+        rec["rechecking"] = False
+        rec["checked_ts"] = time.time()
+        if st == "on":
+            rec["value"] = 1
+            if res.get("rva"):
+                rec["rva"] = res["rva"]
+                rec["dll"] = res["dll"]
+        else:
+            # stale（没加载 Weixin.dll）/ no_proc（进程没了）：记录作废，下次重新判定
+            _uia_gate.pop(pid, None)
+    if st == "on":
+        logd("[UIA] 复核通过：gate 值=1（RVA 0x%X）" % (res.get("rva") or 0))
 
 
 def _uia_gate_tree_ready(pid):
@@ -3261,6 +3409,8 @@ def _uia_gate_worker(pid):
     with _uia_gate_lock:
         prev = _uia_gate.get(pid) or {}
         res.update({"ts": time.time(),
+                    "checked_ts": time.time(),
+                    "rechecking": False,
                     "tree_ready": bool(prev.get("tree_ready")),
                     "confirmed": bool(prev.get("confirmed"))})
         _uia_gate[pid] = res
@@ -3325,7 +3475,13 @@ DEBOUNCE_SEC      = 0.3     # 事件合并窗口
 BURST_SCANS       = 3       # 唤醒后跟进扫描轮数（等微信把 db 变化渲染进 UI 树）
 BURST_GAP_MS      = 300
 IDLE_TICK_MS      = 100     # 空闲时检查唤醒标志的间隔（纯内存判断，不碰 UIA）
-FALLBACK_SCAN_SEC = 120     # 兜底：超过该秒数无任何事件也强制扫一次（实测微信静默期写入很稀疏）
+FALLBACK_SCAN_SEC = 120     # 原兜底间隔（秒）。v0.3.9 起默认不执行，仅作回滚参考值
+FALLBACK_SCAN_ENABLED = False   # v0.3.9：兜底定时扫描停用（代码整段保留，置 True 即恢复）。
+                            #   理由：库里每条新消息都会产生 .db-wal 写入 → 事件必到，
+                            #   定时全量扫只是拿 UIA 空转，还会和失败重试抢主线程。
+FAIL_RETRY_MS     = 2000    # v0.3.9：扫不到会话后的重扫间隔（比 burst 的 300ms 慢，避开 UI 重建期）
+# 【已删除·兜底逻辑】WATCHDOG_SEC（看门狗健康自检周期）已随看门狗整段删除，不再有周期自检。
+#   原文备份：backup\removed_watchdog_20261209.py（段1）
 NO_WECHAT_GAP_MS  = 2000    # 微信窗口不存在时的探测间隔
 
 FILE_LIST_DIRECTORY        = 0x0001
@@ -3464,6 +3620,83 @@ def _save_db_cache(ds_path, wal_ts):
         _note_err("_save_db_cache", e)
 
 
+# ── beta13：测试弹窗的两级门禁探针 ─────────────────────────────────────────
+def _probe_db_ready():
+    """一级门禁：db_storage 是否真的可用。返回 (db_storage 路径 或 None, 命中来源)。
+
+    两条腿：先吃 settings.json 里的定位缓存（毫秒级，不走盘），缓存路径不成立
+    才实扫一次（_find_db_storage 内含深扫，实测 0.3s 量级、最坏 3~5s，只调一次
+    不重试）。两腿都落空即判「没找到库」。
+    """
+    try:
+        ds, _ts, _wal = _load_db_cache()
+        if ds:
+            got = _resolve_db_storage(ds)
+            if got:
+                return str(got), "cache"
+    except Exception as e:
+        _note_err("_probe_db_ready.cache", e)
+    try:
+        ds = _find_db_storage(verbose=False, skip_cache=False)
+    except Exception as e:
+        _note_err("_probe_db_ready.find", e)
+        return None, "error"
+    if not ds:
+        return None, "miss"
+    try:
+        got = _resolve_db_storage(ds)
+    except Exception as e:
+        _note_err("_probe_db_ready.resolve", e)
+        got = None
+    if not got:
+        return None, "miss"
+    return str(got), "scan"
+
+
+def _probe_uia_ready():
+    """二级门禁：微信窗口在不在、UIA 控件树读不读得出会话。
+
+    返回 ("ok" | "no_wechat" | "no_uia", 说明)。
+    判据不是状态位而是「真的读一次」：状态位（tree_ready / 连续空串计数）只是
+    read_sessions 的副产品，存在「状态位说行、实际读不出来」的窗口期，拿它当
+    门禁等于假通过。gate 未就绪时不直接判死，继续实探最多 3 次，任意一次拿到
+    非空会话即放行——三次机会是为了对冲面板线程与后台轮询线程并发读 UIA 时
+    的偶发空返回。
+    """
+    try:
+        hwnd = _wechat_window_handle()
+    except Exception as e:
+        _note_err("_probe_uia_ready.handle", e)
+        hwnd = 0
+    if not hwnd:
+        return "no_wechat", "窗口句柄为空"
+    pid = 0
+    try:
+        pid = _wechat_pid_of(hwnd) or 0
+    except Exception as e:
+        _note_err("_probe_uia_ready.pid", e)
+    if pid:
+        try:
+            if _uia_gate_tree_ready(pid):
+                return "ok", "gate 就绪"
+        except Exception as e:
+            _note_err("_probe_uia_ready.gate", e)
+    _last = ""
+    for _d in (0.0, 0.4, 0.5):
+        if _d > 0:
+            time.sleep(_d)
+        try:
+            _s = read_sessions(hwnd)
+        except Exception as e:
+            _last = str(e)
+            _note_err("_probe_uia_ready.read", e)
+            continue
+        if _s:
+            return "ok", "实探非空"
+        _last = "实探返回空"
+    return "no_uia", _last or "未读取到会话"
+
+
 # 兜底扫盘时跳过的重量级/无关目录（按小写名比较）
 _SCAN_SKIP = {
     "windows", "program files", "program files (x86)", "programdata",
@@ -3473,7 +3706,115 @@ _SCAN_SKIP = {
 }
 
 
-def _scan_xwechat_roots(max_depth=4, max_dirs=200000, budget_sec=5.0, limit=8):
+# ── 深扫（故障触发的重定位）专用配置 ─────────────────────────────────────
+# 背景：db 监听是唯一事件源，找不到库 = 通知功能整体失效。轻量路径（候选全过期时的
+#       补扫）够不够用无所谓，但深扫必须做到「库在固定盘上就一定找得到」，所以参数
+#       比轻量路径激进得多。
+# 边界：本表只被 skip_cache=True 的重定位路径使用；轻量路径仍走 _scan_xwechat_roots()
+#       默认参数，行为与改动前完全一致。
+_SCAN_DIR_NAMES_LIGHT = ("xwechat_files",)
+_SCAN_DIR_NAMES_DEEP = ("xwechat_files", "wechat_files", "wechat files", "weixin_files")
+_DRIVE_FIXED = 3                # GetDriveTypeW 返回值：本地固定盘
+_DEEP_SCAN = dict(
+    max_depth=6,                # 原 4：自定义路径常再套 1~2 层
+    max_dirs=400000,            # 原 200000：每盘配额翻倍
+    limit=8,
+    per_drv_budget=5.0,         # 每盘独立墙钟上限（deadline，扫完即退，不空等）
+    parallel=True,              # 分盘并行，总耗时 ≈ 最慢那个盘
+    deep=True,
+)
+
+
+def _list_scan_drives(deep=False):
+    """列出待扫盘符。
+
+    deep=True（深扫）：GetDriveTypeW 只保留 DRIVE_FIXED，排除 U 盘 / 网络盘 / 光驱；
+                      非系统盘排前面（C 盘目录树最深最杂，垫底避免吃光配额）。
+    deep=False（轻量）：与原实现一致，C→Z 升序、不做盘类型过滤。
+    """
+    out = []
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        r = f"{ch}:\\"
+        try:
+            if not os.path.isdir(r):
+                continue
+            if deep:
+                try:
+                    dt = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(r))
+                except Exception:
+                    dt = _DRIVE_FIXED
+                if dt != _DRIVE_FIXED:
+                    continue
+            out.append(r)
+        except Exception:
+            continue
+    if deep:
+        try:
+            sysd = (os.environ.get("SystemDrive") or "C:").rstrip("\\").upper() + "\\"
+        except Exception:
+            sysd = "C:\\"
+        out.sort(key=lambda d: (d.upper() == sysd, d))
+    return out
+
+
+def _bfs_one_drive(drv, max_depth, per_drv, deadline_at, dir_names, limit, sink, lock):
+    """单盘受限 BFS。
+
+    deadline_at 是绝对墙钟 deadline：队列扫空 / 配额用尽 / 超时任一条件先到即返回，
+    绝不为凑满预算原地空等。
+    """
+    queue = [(drv, 0)]
+    idx = 0
+    seen = 0
+    stop = False
+    tag = drv.rstrip("\\")
+    while idx < len(queue) and not stop:
+        if limit:
+            with lock:
+                if len(sink) >= limit:
+                    break
+        cur, depth = queue[idx]
+        idx += 1
+        if depth > max_depth:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    seen += 1
+                    if seen > per_drv:
+                        logd(f"[唤醒] {tag} 本盘目录配额用尽（已扫 {seen} 个）")
+                        stop = True
+                        break
+                    if time.time() > deadline_at:
+                        logd(f"[唤醒] {tag} 本盘预算用尽（已扫 {seen} 个）")
+                        stop = True
+                        break
+                    try:
+                        if not e.is_dir(follow_symlinks=True):
+                            continue
+                    except Exception:
+                        continue
+                    low = e.name.lower()
+                    if low in dir_names:
+                        pth = Path(e.path)
+                        with lock:
+                            if limit and len(sink) >= limit:
+                                stop = True
+                                break
+                            if str(pth) not in {str(x) for x in sink}:
+                                sink.append(pth)
+                                logd(f"[唤醒] {tag} 命中目录名 {e.name} -> {pth}")
+                        continue               # 命中目录本身不再往下钻
+                    if low in _SCAN_SKIP:
+                        continue
+                    if depth + 1 <= max_depth:
+                        queue.append((e.path, depth + 1))
+        except Exception:
+            continue
+
+
+def _scan_xwechat_roots(max_depth=4, max_dirs=200000, budget_sec=5.0, limit=8,
+                        per_drv_budget=None, parallel=False, deep=False):
     """受限 BFS：微信允许把数据放到任意盘任意路径（实测存在 D:\\新建文件夹\\新建文件夹\\xwechat_files），
     标准路径探测不到时按目录名兜底。深度 / 目录数 / 耗时三重上限，避免拖慢启动。
 
@@ -3484,74 +3825,70 @@ def _scan_xwechat_roots(max_depth=4, max_dirs=200000, budget_sec=5.0, limit=8):
     v0.3.5c 改点（修实现，不只是改注释）：
       ① max_depth 3 → 4。标准路径 %USERPROFILE%\\Documents\\xwechat_files 本身就在第 4 层，
          max_depth=3 时连默认盘里的库都扫不到，兜底等于没有；
-      ② 总配额 50000 → 200000，并把配额按盘均分（per_cap = max_dirs // 盘数），
+      ② 总配额 50000 → 200000，并把配额按盘均分（per_drv = max_dirs // 盘数），
          否则 C 盘把总配额吃光、D 盘的库一个目录都轮不到；
       ③ 逐盘 BFS：一盘用尽换下一盘，不再让单个盘的异常带走整轮扫描；
       ④ 修掉子目录入队时引用未定义变量 drv 导致的 NameError —— 旧代码每遇到第一个
          可下钻子目录就抛异常并被 except 吞掉，BFS 实际只扫到盘根第一层，
          所以 D:\\新建文件夹\\新建文件夹\\xwechat_files 这类深层库从来扫不到。
+
+    v0.3.9c 深扫增强（仅 deep=True 生效，轻量路径完全不受影响）：
+      ① 目录名多形态：xwechat_files / wechat_files / wechat files / weixin_files，
+         兼容微信 3.x、4.x 及改名变体（原实现只认 xwechat_files，混装必漏）；
+      ② 每盘独立预算 per_drv_budget：原实现所有盘共享一个 budget_sec 池子，C 盘吃光后
+         D 盘一个目录都轮不到；现在每盘一个独立 deadline，扫完立即推进下一盘，
+         不会为凑满 5s 原地空等（实测单盘 0.1~0.5s 即完成）；
+      ③ 分盘并行（parallel）：每盘一个 daemon 线程，总耗时 ≈ 最慢那个盘而非各盘之和，
+         总上限等价于 盘数 × per_drv_budget；
+      ④ 盘类型过滤 DRIVE_FIXED：排除 U 盘 / 网络盘 / 光驱，避免网络盘 I/O 卡死拖垮整轮；
+      ⑤ 非系统盘优先：C 盘目录树最深最杂，垫底扫描；
+      ⑥ max_depth 4 → 6、max_dirs 200000 → 400000，覆盖更深的自定义存放层级。
     """
+    names = _SCAN_DIR_NAMES_DEEP if deep else _SCAN_DIR_NAMES_LIGHT
     found = []
+    lock = threading.Lock()
     t0 = time.time()
     try:
-        drives = []
-        for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-            r = f"{ch}:\\"
-            try:
-                if os.path.isdir(r):
-                    drives.append(r)
-            except Exception:
-                continue
+        drives = _list_scan_drives(deep=deep)
         if not drives:
             return found
         per_drv = max(8000, int(max_dirs) // max(1, len(drives)))
-        for drv in drives:
-            if time.time() - t0 > budget_sec:
-                logd(f"[唤醒] 扫描总预算用尽（已耗时 {time.time() - t0:.1f}s）")
-                break
-            queue = [(drv, 0)]
-            idx = 0
-            drv_seen = 0
-            stop = False
-            while idx < len(queue) and not stop:
-                cur, depth = queue[idx]
-                idx += 1
-                if depth > max_depth:
-                    continue
-                try:
-                    with os.scandir(cur) as it:
-                        for e in it:
-                            drv_seen += 1
-                            if drv_seen > per_drv:
-                                logd(f"[唤醒] {drv} 目录配额用尽（本盘已扫 {drv_seen} 个）")
-                                stop = True
-                                break
-                            if time.time() - t0 > budget_sec:
-                                logd(f"[唤醒] 扫描总预算用尽（已扫 {drv_seen} 个 / {time.time() - t0:.1f}s）")
-                                stop = True
-                                break
-                            try:
-                                if not e.is_dir(follow_symlinks=True):
-                                    continue
-                            except Exception:
-                                continue
-                            low = e.name.lower()
-                            if low == "xwechat_files":
-                                p = Path(e.path)
-                                if str(p) not in {str(x) for x in found}:
-                                    found.append(p)
-                                if len(found) >= limit:
-                                    return found
-                                continue               # 命中目录本身不再往下钻
-                            if low in _SCAN_SKIP:
-                                continue
-                            if depth + 1 <= max_depth:
-                                queue.append((e.path, depth + 1))
-                except Exception:
-                    continue
+        per_budget = float(per_drv_budget if per_drv_budget else budget_sec)
+        logd(f"[唤醒] 扫描启动 deep={deep} 盘={drives} 每盘配额={per_drv} 每盘预算={per_budget}s")
+
+        def _run(drv):
+            try:
+                _bfs_one_drive(drv, max_depth, per_drv, time.time() + per_budget,
+                               names, limit, found, lock)
+            except Exception as e:
+                logd(f"[唤醒] 扫描 {drv} 异常: {e!r}")
+
+        if parallel and len(drives) > 1:
+            ths = []
+            for drv in drives:
+                th = threading.Thread(target=_run, args=(drv,), daemon=True,
+                                      name=f"dbscan-{drv[0].upper()}")
+                th.start()
+                ths.append(th)
+            for th in ths:
+                th.join(timeout=per_budget + 1.0)
+            alive = [th.name for th in ths if th.is_alive()]
+            if alive:
+                logd(f"[唤醒] 并行扫盘未在预算内收敛: {alive}（结果仍返回）")
+        else:
+            for drv in drives:
+                if time.time() - t0 > budget_sec:
+                    logd(f"[唤醒] 扫描总预算用尽（已耗时 {time.time() - t0:.2f}s）")
+                    break
+                _run(drv)
+                if limit and len(found) >= limit:
+                    break
+        logd(f"[唤醒] 扫描结束 deep={deep} 命中 {len(found)} 个 耗时 {time.time() - t0:.2f}s")
     except Exception as e:
         logd(f"[唤醒] 扫描 xwechat_files 异常: {e!r}")
-    return found
+    # 并行模式下可能有 daemon 线程超出 join 预算仍在扫，这里必须返回快照，
+    # 否则调用方会在迭代过程中被后台线程 append，拿到半成品候选列表。
+    return list(found)
 
 
 _db_probe_report = []      # 最近一次定位过程（--db-status 用）
@@ -3596,7 +3933,7 @@ def _resolve_db_storage(p):
     return None
 
 
-def _find_db_storage(verbose=False):
+def _find_db_storage(verbose=False, skip_cache=False):
     r"""定位微信 db_storage（多来源探测）:
       0. settings.json 的 wechat_db_root —— 手动指定，优先级最高
       0.5 settings.json 的 db_storage_cache —— 上次定位结果，目录还在且库仍在写就复用
@@ -3623,19 +3960,8 @@ def _find_db_storage(verbose=False):
     def _rec(msg):
         _db_probe_report.append(msg)
         log(f"[定位] {msg}")
-        # v0.3.5a：定位过程同时落 data\diag.log（每次定位整体重写一遍）。
-        # 正式版 log() 只放行白名单前缀、logd() 在非测试版完全静默，
-        # 朋友机出问题时拿不到任何定位线索；这份文件就是给人直接回传用的。
-        try:
-            _diag = DATA_DIR / "diag.log"
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            _diag.write_text(
-                "WeChatNotifier 库定位诊断  " + datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\r\n"
-                + "\r\n".join(_db_probe_report) + "\r\n",
-                encoding="utf-8-sig",
-            )
-        except Exception:
-            pass
+        # v0.3.10：停写 data\diag.log —— 探测过程只保留在内存 _db_probe_report，
+        # 供界面与调用方按需展示，不再单独落盘诊断文件。
 
     # 0. 手动指定：db_storage / wxid 目录 / xwechat_files 根都认
     try:
@@ -3658,6 +3984,11 @@ def _find_db_storage(verbose=False):
     #     库超过 WAL_STALE_SEC 没写入 → 不信缓存（用户可能把库搬到别的盘了），
     #     落到下面的完整探测 + 候选合并。
     _cache_path, _cache_ts, _cache_wal = _load_db_cache()
+    if skip_cache:
+        # v0.3.9b：故障触发的深扫重定位专用。此时缓存的"上次结论"恰恰是可疑对象，
+        # 再复用它等于原地打转，所以整档跳过，并强制走到扫盘。
+        _cache_path = None
+        _rec("【重定位】跳过缓存快路径，强制完整探测 + 扫盘")
     if _cache_path is not None:
         _cdir_ok = _cache_path.is_dir() and (
             ((_cache_path / "session").is_dir() and (_cache_path / "message").is_dir())
@@ -3706,7 +4037,9 @@ def _find_db_storage(verbose=False):
     #    新库即便在 D 盘深处也永远扫不到。现在改成：前面候选全部长期无写入
     #    （疑似微信换过存储位置）→ 补扫一遍，把扫到的候选**并入** cands 一起排序，
     #    由 WAL 新鲜度决定谁是真库，而不是由"哪一档先命中"决定。
-    _need_scan = not cands
+    _need_scan = (not cands) or skip_cache
+    if skip_cache and cands:
+        _rec("【重定位】已有 %d 个候选，仍按深扫要求全盘再找一遍" % len(cands))
     if not _need_scan:
         try:
             _wal_keys = [k[1] for k in (_ds_fresh(d) for d in cands) if k[0] == 1]
@@ -3726,7 +4059,35 @@ def _find_db_storage(verbose=False):
                 _seen.add(str(Path(_d).resolve()).lower())
             except Exception:
                 _seen.add(str(_d).lower())
-        for _xr in _scan_xwechat_roots():
+        # v0.3.9c：深扫与轻量补扫走不同参数集。
+        #   深扫（skip_cache=True，故障触发）→ 多目录名 / 每盘独立预算 / 分盘并行 / 仅固定盘；
+        #   轻量补扫 → 沿用默认参数，行为与本次改动前完全一致。
+        if skip_cache:
+            _scan_seeds = _scan_xwechat_roots(**_DEEP_SCAN)
+            # AppData 整树在 _SCAN_SKIP 里被跳过，但库确实可能被塞在
+            # %LOCALAPPDATA%\<vendor>\xwechat_files 这类位置，这里补一轮深度 2 的定点探测。
+            for _env in ("LOCALAPPDATA", "APPDATA"):
+                _base = os.environ.get(_env)
+                if not _base or not os.path.isdir(_base):
+                    continue
+                try:
+                    with os.scandir(_base) as _it:
+                        for _e in _it:
+                            try:
+                                if not _e.is_dir(follow_symlinks=False):
+                                    continue
+                                for _nm in _SCAN_DIR_NAMES_DEEP:
+                                    _cand_dir = os.path.join(_e.path, _nm)
+                                    if os.path.isdir(_cand_dir):
+                                        _scan_seeds.append(Path(_cand_dir))
+                                        _rec(f"AppData 定点命中 {_cand_dir}")
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+        else:
+            _scan_seeds = _scan_xwechat_roots()
+        for _xr in _scan_seeds:
             try:
                 _c = _db_storage_candidates(_xr)
                 _rec(f"兜底扫描命中 {_xr}（候选 {len(_c)} 个）")
@@ -5432,7 +5793,28 @@ def _panel_render_controls(s, st):
     #   原来照抄 P_FOOT_INK_HOT 画亮字 → 白底白字看不见。改为按悬停后
     #   的真实底色亮度取字色：白底必然落到深墨 (26,26,28)，与静态层一致。
     _gx, _gy, _gw, _gh = L["ghost"]
-    if hov == "ghost":
+    # beta13：门禁探测期间这枚胶囊锁死（点击在 _on_press 里就被吃掉，连按压回弹
+    # 都不播）。静态层画的白胶囊与「发送一条测试弹窗」是烘焙进底图的，盖不住就
+    # 只能重画：这里用一块不透明的暗灰胶囊把静态层那层白底压掉，再按同一字体、
+    # 同一坐标把文案重画一遍（只把字色降成暗灰）。
+    # 关键在于「盖住白底」与「重画文字」必须同一帧完成 —— 只盖不画会让文案消失
+    # 一瞬再回来，用户看到的就是闪烁。
+    # 注意：本函数是模块级函数，没有 self —— 忙碌标记必须从 state 字典里取
+    _g_busy = bool(st.get("test_busy"))
+    if _g_busy:
+        _bpad = max(2, px(2.0))                      # 外扩，压干净静态层的白边与淡描边
+        _btw = max(1, px(_gw)) + 2 * _bpad
+        _bth = max(1, px(_gh)) + 2 * _bpad
+        _hgb = Image.new("RGBA", (_btw, _bth), (0, 0, 0, 0))
+        ImageDraw.Draw(_hgb).rounded_rectangle(
+            [0, 0, _btw - 1, _bth - 1], radius=max(1, px(_gh / 2.0) + _bpad),
+            fill=(200, 200, 207, 255), outline=(0, 0, 0, 34),
+            width=max(1, px(1.0)))
+        lay.alpha_composite(_hgb, (px(_gx) - _bpad, px(_gy) - _bpad))
+        # 文案同位置同字重重画，只降字色 → 不闪、只是变暗
+        T(_gx + _gw / 2.0, _gy + _gh / 2.0, "发送一条测试弹窗",
+          F(False, P_FONT["btn"]), (126, 126, 134), "mm")
+    elif hov == "ghost":
         _htw, _hth = max(1, px(_gw)), max(1, px(_gh))
         _hlg = Image.new("RGBA", (_htw, _hth), (0, 0, 0, 0))
         # 白胶囊叠白高光等于没变化，悬停反馈改由一圈淡墨描边承担（只加边框，不压字）
@@ -5837,8 +6219,11 @@ def _download_installer(urls, filename, sha256_hex="", size=0, on_tick=None, tim
 
 
 def _app_dir_log_path():
-    """自动更新时安装日志的落盘路径：软件目录内 update.log（放不下则返回 None 不写日志）。
-    放软件目录是为了跟程序本体同生共死，卸载时一并被清掉，不在用户磁盘上留孤儿文件。"""
+    """【已停用】原自动更新安装日志 update.log 的落盘路径。
+
+    2026-12-09 起 update.log 停写（用户不需要这份日志）：安装器不再收到 /LOG，
+    本函数与 _read_log_tail 均无主流程调用点，保留备查，勿再新增调用。
+    """
     try:
         if getattr(sys, "frozen", False):
             base = os.path.dirname(os.path.abspath(sys.executable))
@@ -6011,7 +6396,8 @@ def _resolve_update_pending():
         "current": str(VERSION),
         "setup": str(data.get("setup") or ""),
         "ts": str(data.get("ts") or ""),
-        "log_tail": _read_log_tail(_app_dir_log_path()),
+        # update.log 已停写，不再读安装日志（同时省掉 _app_dir_log_path 的写权限探针）
+        "log_tail": [],
     }
     if target and _ver_tuple(VERSION) >= _ver_tuple(target):
         _settle_update_pending("ok", info)
@@ -6038,13 +6424,18 @@ def _report_update_result(root=None):
     _settle_update_pending("failed", info)
     if root is None:
         return
-    last = tail[-1] if tail else "未找到安装日志 update.log"
-    if len(last) > 46:
-        last = last[:45] + "…"
+    # update.log 已停写：tail 通常为空，此时给通用说明，不再提"未找到安装日志"。
+    if tail:
+        last = tail[-1]
+        if len(last) > 46:
+            last = last[:45] + "…"
+        detail = "安装日志末尾：" + last
+    else:
+        detail = "安装过程未记录日志，可直接重装安装包"
     try:
         _UpdateDialog(root, "更新失败",
                       "仍是 v%s，目标是 v%s" % (info["current"], info["target"]),
-                      "安装日志末尾：" + last,
+                      detail,
                       (("打开安装包路径",
                         lambda: (_open_dir(info.get("setup") or _update_temp_dir()), True)[1], False),),
                       life_ms=30000, close_btn=True)
@@ -6063,22 +6454,17 @@ def _spawn_updater_installer(setup_path):
         exe = os.path.abspath(setup_path)
         if not exe.lower().endswith(".exe") or not os.path.isfile(exe):
             return False
-        # 安装日志落到软件目录内（卸载时一并清除），不再散落到运行安装包的位置。
-        # Inno 的 /LOG 不认引号包裹的含空格路径，所以用「相对文件名 + 工作目录」
-        # 把日志锚定到软件目录，路径带空格也不会断参。
+        # 【已停写 update.log】不再给安装器传 /LOG：用户明确不需要这份安装日志。
+        # 更新结果判定走 update_pending.json，与该日志无关；失败提示在取不到
+        # 日志末尾时走通用文案，因此停写不影响任何功能。
         # /UPDATING=1 是给安装器区分「自动更新」与「手工双击」的唯一标记：
         # 自动更新时旧实例已被本进程 os._exit 掉，安装器只需 1 秒兜底；
         # 手工双击时旧实例常驻托盘不会自己退，等它等于白等，安装器直接转强杀。
         args = [exe, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOSTART=1",
                 "/DESKTOPICON=0", "/UPDATING=1"]
-        log_path = _app_dir_log_path()
-        work_dir = None
-        if log_path:
-            args.append("/LOG=%s" % os.path.basename(log_path))
-            work_dir = os.path.dirname(log_path)
         subprocess.Popen(
             args,
-            cwd=work_dir,
+            cwd=None,
             creationflags=0x00000008 | 0x00000200,   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=True,
@@ -6210,7 +6596,8 @@ class _UpdateDialog(object):
     """
 
     def __init__(self, root, title, line1, line2, buttons=(), life_ms=25000,
-                 note=None, sign="", preview=None, swatches=None, close_btn=True):
+                 note=None, sign="", preview=None, swatches=None, close_btn=True,
+                 click_close=False):
         self.root = root
         self._rects = []          # [(x0, y0, x1, y1, action)] 物理坐标；action 为 URL 串或可调用对象
         self._toast = None
@@ -6224,6 +6611,9 @@ class _UpdateDialog(object):
         # 驻留、等用户决策的卡片才给关闭胶囊；自动到期的提示卡、下载/安装链路的中间窗
         # 一律不给（life_ms 到时自然消失，多一个按钮只会让人误以为能中断流程）。
         self._has_close = bool(close_btn)
+        # beta13：可选「点空白处关闭」。只给自动到期的提示卡开（6s 后本来也会关，
+        # 提前点掉没有任何副作用）；带按钮的决策卡不开，否则手一滑就把选择卡误关。
+        self._click_close = bool(click_close)
         self._close_hot = False
         self._close_hit = (0.0, 0.0, -1.0, -1.0)
         self._close_geom = None
@@ -6455,6 +6845,11 @@ class _UpdateDialog(object):
             pass
 
     def _on_press(self, e):
+        # beta13：每次按下都清一遍拖动状态，避免上一次拖动留下的 _drag_moved 影响
+        # 「点空白处关闭」的判定
+        self._drag_from = None
+        self._drag_origin = None
+        self._drag_moved = False
         # beta10：右上角关闭按钮优先于其它命中
         if self._hit_close(e.x, e.y):
             self.close()
@@ -6508,12 +6903,22 @@ class _UpdateDialog(object):
             _note_err("_UpdateDialog._on_motion", ex)
 
     def _on_release(self, e):
+        # beta13：先记住「这次按下落在空白区」和「有没有移动」，再把拖动状态清掉，
+        # 否则清完就分不清「点了一下空白」和「拖了一下窗口」。
+        _on_blank = self._drag_from is not None
+        _dragged = bool(getattr(self, "_drag_moved", False))
         self._drag_from = None
         self._drag_origin = None
         _p = getattr(self, "_press", None)
         if _p is not None:
             for _k in list(_p.items.keys()):
                 _p.up(_k)
+        # 点空白处关闭（拖动过 3px 以上不算点击，避免手抖误关）
+        if getattr(self, "_click_close", False) and _on_blank and not _dragged:
+            try:
+                self.close()
+            except Exception as _e:
+                _note_err("_UpdateDialog._on_release.close", _e)
 
     # ── 方案 B：按压回弹（整窗 + 每个文字按钮）──
     def _press_obj(self):
@@ -6673,7 +7078,11 @@ def _pick_hue_img(w_px, h_px, r_px):
 
 
 # ── 方案 B：按压回弹 —— 位图 transform 与二阶弹簧 ───────────────────────
-_PRESS_KEYS = ("ghost", "primary", "gh_btn", "upd_btn")
+_PRESS_KEYS = ("primary", "gh_btn", "upd_btn")   # 测试弹窗按钮(ghost)不播按压回弹：回弹+变灰叠加看着像闪一下
+# 「发送一条测试弹窗」灰暗锁定态的最短展示时长（毫秒）：探测经常几十毫秒就回来，
+# 不设下限的话灰态只存在一两帧，肉眼就是「闪一下」。0.6s 足够看清「变灰 → 解锁」，
+# 又不会让手感发粘；探测本身更慢时按实际耗时走，不叠加。
+TEST_LOCK_MIN_MS = 600
 
 
 def _press_img(img, items):
@@ -8730,6 +9139,8 @@ class _ControlPanel(object):
             "wechat_ver": self.wechat_ver,
             "caret_on": self._caret_on,
             "upd_txt": "检测中" if getattr(self, "_upd_busy", False) else P_FOOT_UPD_TXT,
+            # v0.3.10：测试弹窗门禁探测期间为 True，渲染层据此把按钮画成灰暗锁定态（不写文案）
+            "test_busy": bool(getattr(self, "_test_busy", False)),
             "sw_anim": self._sw_anim,
             "dur_menu": {"p": self._dmenu_p, "hover": self._dmenu_hover,
                          "cur": int(self.dur_text or DUR_DEFAULT)},
@@ -8757,6 +9168,10 @@ class _ControlPanel(object):
         P = GLASS_PAD * self.s
         items = []
         for key in _PRESS_KEYS:
+            # beta13：灰暗锁定期间不给测试胶囊做位图缩放 —— 缩放会把灰胶囊和重画的
+            # 文案一起缩小，松手再弹回，视觉上像「按钮还能动」，与锁定态矛盾。
+            if key == "ghost" and getattr(self, "_test_busy", False):
+                continue
             sc = p.scale(key)
             if abs(sc - 1.0) < 0.002:
                 continue
@@ -8885,6 +9300,10 @@ class _ControlPanel(object):
         if _cx is None:
             _cx, _cy = ev.x + GLASS_PAD * self.s, ev.y + GLASS_PAD * self.s
         name = self._hit(_cx, _cy)
+        # beta13：测试弹窗按钮在门禁探测期间处于灰暗锁定态 —— 点击直接吃掉，
+        # 既不分发也不播按压回弹（否则按下会缩一下，看着像还能点）。
+        if name == "ghost" and getattr(self, "_test_busy", False):
+            return
         self._warm_note(name)    # beta16：用户已就位点击，对应预热项就地让位
         if name in _PRESS_KEYS:
             # 方案 B：按下先缩到 0.96，松开走弹簧回 1.0（含约 6% 过冲，短促干脆）
@@ -9763,11 +10182,112 @@ class _ControlPanel(object):
             _note_err("_ControlPanel._open_choice_card", e)
 
     def _send_test_toast(self):
+        """底栏「发送一条测试弹窗」：先过两级门禁，全通才弹原测试窗。
+
+        这枚按钮实际被当成「链路通不通」的自检用。db_storage 没定位到、或 UIA
+        读不出会话时，硬弹一条测试窗只会让人以为一切正常。所以先探一次：
+        一级看 db、二级看 UIA，任何一级不过就弹一张 6 秒提示卡说明卡在哪，
+        全通才走原来的 _show_toast。
+        探测跑后台线程（深扫最坏 3~5s），Tk 主循环零阻塞；期间按钮整体变灰变暗、
+        点击被吃掉（防连点），文案保持原位置只降字色不消失；检测完 + 弹窗流程走完
+        才恢复亮态并可再次点击。
+        """
+        if getattr(self, "_test_busy", False):
+            return                                  # 防连点：探测还在跑，直接吃掉这次点击
+        self._test_busy = True
+        self._test_lock_t0 = time.time()            # 记下入锁时刻，给最短展示时长兜底
         try:
-            _show_toast(self.root, "WeChatNotifier", "这是一条测试弹窗")
-            log("[面板] 已发送测试弹窗")
+            self._redraw()                          # 立刻把按钮画成灰暗锁定态
         except Exception as e:
-            _note_err("_ControlPanel._send_test_toast", e)
+            _note_err("_ControlPanel._send_test_toast.busy", e)
+
+        def work():
+            line1 = ""
+            line2 = ""
+            try:
+                ds, why_db = _probe_db_ready()
+                if not ds:
+                    log("[面板] 测试弹窗门禁：db_storage 未就绪（%s）" % why_db)
+                    line1 = "暂未找到 db_storage 所在地"
+                    line2 = "请检查微信数据目录是否存在"
+                else:
+                    log("[面板] 测试弹窗门禁：db_storage 就绪（%s）%s" % (why_db, ds))
+                    r, why_uia = _probe_uia_ready()
+                    if r == "no_wechat":
+                        log("[面板] 测试弹窗门禁：未检测到微信窗口")
+                        line1 = "未检测到微信运行 请先启动并登录微信"
+                    elif r == "no_uia":
+                        log("[面板] 测试弹窗门禁：UIA 不可读（%s）" % why_uia)
+                        line1 = "暂未找到可读 UIA 请检查任务栏是否存在微信窗口"
+                    else:
+                        log("[面板] 测试弹窗门禁：UIA 可读（%s）" % why_uia)
+            except Exception as e:
+                _note_err("_ControlPanel._send_test_toast.work", e)
+                line1 = line1 or "检测过程出现异常 请稍后再试"
+            try:
+                self.root.after(0, lambda: self._on_test_gate(line1, line2))
+            except Exception as e:
+                _note_err("_ControlPanel._send_test_toast.after", e)
+
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except Exception as e:
+            _note_err("_ControlPanel._send_test_toast.thread", e)
+            self._test_busy = False
+            try:
+                self._redraw()
+            except Exception:
+                pass
+
+    def _unlock_test_button(self):
+        """灰暗锁定态的唯一出口：清标记 + 重绘一次（幂等，重复调用无副作用）。
+
+        带最短展示时长兜底：探测正常时几十毫秒就回来，灰态只存在一两帧，肉眼
+        就是「闪一下」。所以解锁前先补齐 TEST_LOCK_MIN_MS；若实际耗时已经超过
+        这个下限，直接放行，不做二次等待。补时走 after 递归调用自身，第二次进入
+        时耗时已够，落到真正解锁分支。
+        """
+        if not getattr(self, "_test_busy", False):
+            return
+        try:
+            _held_ms = (time.time() - float(getattr(self, "_test_lock_t0", 0.0))) * 1000.0
+        except Exception:
+            _held_ms = float(TEST_LOCK_MIN_MS)
+        _left_ms = TEST_LOCK_MIN_MS - _held_ms
+        if _left_ms > 20:                           # 剩下的时间肉眼可辨，才值得补
+            try:
+                self.root.after(int(_left_ms), self._unlock_test_button)
+                return
+            except Exception as e:
+                _note_err("_ControlPanel._unlock_test_button.delay", e)
+        self._test_busy = False
+        self._test_lock_t0 = 0.0
+        try:
+            self._redraw()
+        except Exception as e:
+            _note_err("_ControlPanel._unlock_test_button", e)
+
+    def _on_test_gate(self, line1, line2):
+        """门禁结果回主线程：line1 为空 = 两级全通，放行原测试弹窗；否则弹提示卡。
+
+        beta13：锁定范围只到「检测完」这一帧 —— 结果一回来先解锁恢复亮态，
+        随后才弹窗。弹窗流程不再占着锁，否则等 5~6 秒才能再点，手感发粘。
+        """
+        try:
+            self._unlock_test_button()              # 检测完立即恢复亮态与可点击
+        except Exception as e:
+            _note_err("_ControlPanel._on_test_gate.unlock", e)
+        try:
+            if not line1:
+                _show_toast(self.root, "WeChatNotifier", "这是一条测试弹窗")
+                log("[面板] 已发送测试弹窗")
+                return
+            # 提示卡：点击任意空白处关，或 6s 自动关（两条路都留着，不互相妨碍）
+            _UpdateDialog(self.root, "测试弹窗暂不可用", line1, line2,
+                          (), life_ms=6000, close_btn=False, click_close=True)
+            log("[面板] 测试弹窗被门禁拦下：%s" % line1)
+        except Exception as e:
+            _note_err("_ControlPanel._on_test_gate", e)
 
 
     def _open_github(self):
@@ -9801,7 +10321,7 @@ class _ControlPanel(object):
             _UpdateDialog(self.root, "检测更新",
                           "本地测试版 %s" % ver_text(),
                           "未上传云端，按测试版运行", (), life_ms=6000,
-                          close_btn=False)
+                          close_btn=False, click_close=True)
             return
         if not isinstance(info, dict) or not info:
             # 双源（Gitee 优先 → GitHub 回退）都没拿到 version.json：
@@ -9820,7 +10340,8 @@ class _ControlPanel(object):
         if _ver_tuple(remote) <= _ver_tuple(loc):
             _UpdateDialog(self.root, "已是最新版本",
                           "当前 %s，远端 %s" % (ver_text(), _disp_ver(remote)),
-                          "无需更新", (), life_ms=6000, close_btn=False)
+                          "无需更新", (), life_ms=6000, close_btn=False,
+                          click_close=True)
             return
         urls = _installer_urls(info)
         try:
@@ -9886,7 +10407,7 @@ class _ControlPanel(object):
                     log("[更新] 下载失败：%s" % reason)
                     _UpdateDialog(self.root, "下载失败", "所有下载源都没能拿到安装包",
                                   str(reason)[:56], (), life_ms=15000,
-                                  close_btn=False)
+                                  close_btn=False, click_close=True)
                     return
                 log("[更新] 下载完成：%s ← %s" % (path, src))
                 _UpdateDialog(self.root, "下载完成，可以安装了",
@@ -10026,6 +10547,12 @@ class _ControlPanel(object):
             self._release_visual()
         except Exception as e:
             _note_err("_ControlPanel.hide", e)
+        # 方案 F：关闭面板后延迟裁剪工作集，使内存尽快回落。
+        # 避免反复开关托盘导致 Timer 堆积：模块级标志控制最多一个待执行定时器。
+        global _trim_pending
+        if not _trim_pending:
+            _trim_pending = True
+            threading.Timer(4.0, _trim_set_workingset).start()
 
     def show(self):
         self._hidden_by_user = False
@@ -10771,6 +11298,20 @@ def run_background(show_panel=False, want_hint=False):
     _rec_pending = [None]       # 待落盘的序列化文本（None = 无待写）
     _rec_timer = [None]         # 延迟写盘的 after id
 
+    def _dump_records(recs):
+        """序列化判重记录：每个会话占一行，便于人工核对「谁为什么弹/不弹」。
+
+        只改排版不改结构：整体仍是合法 JSON，读取侧照旧 json.loads，
+        每个会话内部继续用紧凑分隔符，避免单行过长。
+        """
+        if not recs:
+            return "{}"
+        lines = []
+        for _k, _v in recs.items():
+            lines.append("  " + json.dumps(_k, ensure_ascii=False) + ": "
+                         + json.dumps(_v, ensure_ascii=False, separators=(",", ":")))
+        return "{\n" + ",\n".join(lines) + "\n}"
+
     def _flush_records(_=None):
         """把待写快照原子落盘。写失败只记诊断，绝不影响判重与弹窗。"""
         _rec_timer[0] = None
@@ -10816,26 +11357,132 @@ def run_background(show_panel=False, want_hint=False):
 
     empty_count = 0
     com_error_count = 0
+    scan_fail = 0        # v0.3.9：连续扫不到会话的轮数（None 与 [] 合并计数）
     reset_cycle = 0
-    MAX_EMPTY_BEFORE_RESET = 50
-    MAX_COM_ERRORS = 5
+    MAX_EMPTY_BEFORE_RESET = 50   # 【v0.3.9 起不再使用】空列表已并入 scan_fail 统一计数
+    MAX_COM_ERRORS = 15           # v0.3.9：5 → 15。失联约 16 秒（5 轮×2s 重试）才复核、
+                                  # 约 48 秒（15 轮）才 reset，避免偶发抖动触发重置
+    _UIA_RECHECK_AT = (5, 10, 15) # 连败到这些轮数各 force 复核一次 gate
 
     # ── 方案A 驱动源: 目录事件 → 去抖 → 扫描 ──
     _last_scan_ts  = [0.0]
     _burst_left    = [0]
     _backoff_until = [0.0]
+    # 【已删除·兜底逻辑】_last_wd_ts / _last_wd_check（看门狗扫描计时与自检计时）已删。
+    #   原文备份：backup\removed_watchdog_20261209.py（段2）
     _watchers = []
-    _db_storage = _find_db_storage()
-    if _db_storage:
+
+    def _start_watchers(storage):
+        """按 db_storage 建 session/message 两个监听线程；返回真正起来的个数。
+
+        旧代码这段是内联写死在启动处的，重定位要复用同一套重建动作，抽成函数。
+        先停掉现有线程再重建，防止换了库还留着监听旧目录的僵尸句柄。
+        """
+        for _w in list(_watchers):
+            try:
+                _w.stop()
+            except Exception as e:
+                _note_err("唤醒.start_watchers.stop", e)
+        _watchers.clear()
+        if not storage:
+            return 0
+        storage = Path(storage)
         for _sub in ("session", "message"):
-            _d = _db_storage / _sub
-            if _d.is_dir():
-                _w = _FileWatcher(_d)
-                _w.start()
-                _watchers.append(_w)
+            _d = storage / _sub
+            try:
+                if _d.is_dir():
+                    _w = _FileWatcher(_d)
+                    _w.start()
+                    _watchers.append(_w)
+            except Exception as e:
+                _note_err(f"唤醒.start_watchers.{_sub}", e)
+        return len(_watchers)
+
+    _db_storage = _find_db_storage()
+    _n_watchers = _start_watchers(_db_storage)
+    # 启动阶段的定位属于轻量路径：成与不成都不写 error.log。
+    # 真扫不到会由后面的故障触发链路深扫一次，深扫也失败才落盘。
+    if _n_watchers:
         logd(f"[唤醒] 监听根目录 {_db_storage} ｜ 子目录 {[Path(w.path).name for w in _watchers]}")
     else:
-        logd("[唤醒] 未找到 db_storage，退化为兜底定时扫描")
+        logd("[唤醒] 未找到 db_storage，监听未启动（不兜底，等故障触发的深扫重定位）")
+
+    # ── v0.3.9b：故障触发的深扫重定位 ────────────────────────────────
+    #   明确不走定时兜底，也不是周期复核：唯一触发条件是「轻量扫描连不住会话」。
+    #   平时一次都不扫盘；真扫不到了才在后台深扫一次库位置，命中就重建监听，
+    #   仍然命中不了就把结论写进 error.log。一次故障周期只做一次。
+    _reloc = {"state": "idle", "tries": 0, "ts": 0.0, "root": None, "reason": "", "fatal": 0}
+    RELOC_MIN_GAP = 120.0    # 两次深扫最小间隔（秒），防止连续失联时反复扫盘拖慢机器
+    RELOC_AT = 5             # 连败到第几轮触发深扫：5 轮 × FAIL_RETRY_MS(2s) ≈ 10s 后深扫一次
+    NO_WATCH_POLL_MS = 5000  # 一个监听都没建起来时，仅用于"发现扫不到"的低频探测间隔
+
+    def _reloc_apply(new_root, reason):
+        """主线程：落到深扫结论。只有深扫也没兜住才落盘，成功一律静默。"""
+        nonlocal _db_storage
+        _reloc["state"] = "done"
+        if not new_root:
+            _reloc["tries"] += 1
+            logd(f"[重定位] 深扫仍未找到 db_storage（{reason}）")
+            # 同一次运行里只落盘第一条：真故障会每 RELOC_MIN_GAP 反复深扫，
+            # 重复写同一结论只会把 error.log 变成噪声。
+            if not _reloc["fatal"]:
+                _reloc["fatal"] = 1
+                _wd_log(f"重定位失败：{reason}；已在后台完整深扫仍未找到 db_storage，"
+                        f"监听无法建立（可在设置里手动指定微信库目录）", force=True)
+            return
+        old = str(_db_storage) if _db_storage else ""
+        new = str(Path(new_root))
+        _db_storage = Path(new_root)
+        n = _start_watchers(_db_storage)
+        if old and old.lower() == new.lower():
+            logd(f"[重定位] 库路径未变 {new}，已重建 {n} 个监听")
+        else:
+            logd(f"[重定位] 库路径变更 {old or '(未定位)'} → {new}，已重建 {n} 个监听")
+
+    def _reloc_worker(reason):
+        """后台线程：真深扫。最坏约 5s（扫盘预算），绝不能放主线程，否则弹窗/退出检测全停。
+
+        只把结果写进 _reloc 字典，不碰任何 Tk 对象 —— 跨线程调 root.after 不安全，
+        由主线程的 _reloc_pump 统一取走应用。
+        """
+        got = None
+        try:
+            got = _find_db_storage(skip_cache=True)
+        except Exception as e:
+            _note_err("唤醒.relocate.scan", e)
+        _reloc["root"] = got
+        _reloc["reason"] = reason
+        _reloc["state"] = "ready"
+
+    def _reloc_pump():
+        """主线程：把后台深扫结果落到运行时。每轮 _wait_next / _poll 都会来问一次。"""
+        if _reloc["state"] != "ready":
+            return
+        got, reason = _reloc["root"], _reloc["reason"]
+        _reloc["root"] = None
+        _reloc["reason"] = ""
+        _reloc_apply(got, reason)
+
+    def _reloc_kick(reason):
+        """主线程：深扫触发入口。一次故障周期只做一次，且两次之间至少隔 RELOC_MIN_GAP。"""
+        now = time.time()
+        if _reloc["state"] in ("running", "ready"):
+            return
+        if _reloc["state"] == "done" and now - _reloc["ts"] < RELOC_MIN_GAP:
+            return
+        _reloc["state"] = "running"
+        _reloc["ts"] = now
+        logd(f"[重定位] 触发后台深扫（{reason}）")
+        try:
+            threading.Thread(target=lambda: _reloc_worker(reason), daemon=True,
+                             name="relocate:db").start()
+        except Exception as e:
+            _reloc["state"] = "done"
+            _note_err("唤醒.relocate.thread", e)
+
+    # 【已删除·兜底逻辑】_watchers_ok() / _watchdog_due()（看门狗健康判定与兜底扫描放行）
+    #   已整段删除。现在没有"监听挂了自动补扫"这条路径，监听异常只能靠重启程序恢复。
+    #   原文备份：backup\removed_watchdog_20261209.py（段3）
 
     def _consume_wake():
         """去抖: 最后一个事件距今 >= DEBOUNCE_SEC 才算一次有效唤醒"""
@@ -10852,11 +11499,15 @@ def run_background(show_panel=False, want_hint=False):
         return True
 
     def _wait_next():
-        """空闲等待: 有事件→扫; 事件后跟进 burst; 长时间无事件→兜底扫"""
+        """空闲等待: 有事件→扫; 事件后跟进 burst; 其余时间纯空转，不做兜底扫描"""
         now = time.time()
+        # v0.3.9b：先取走后台深扫结论（可能刚重建好监听）
+        _reloc_pump()
         if now < _backoff_until[0]:
             root.after(int((_backoff_until[0] - now) * 1000) + 10, _wait_next)
             return
+        # v0.3.9：成功态的周期复核（旧 A）与事件复核（旧 B1）已删除。
+        # 这里只保留纯内存的"该不该扫"判断，不再为 gate 取窗口、读字节。
         if _consume_wake():
             _burst_left[0] = BURST_SCANS
             root.after(0, _poll)
@@ -10865,8 +11516,19 @@ def run_background(show_panel=False, want_hint=False):
             _burst_left[0] -= 1
             root.after(BURST_GAP_MS, _poll)
             return
-        if now - _last_scan_ts[0] >= FALLBACK_SCAN_SEC:
-            logd("[唤醒] 长时间无事件，执行兜底扫描")
+        # 【已删除·兜底逻辑】原"监听不健康 → 健康兜底扫描"分支已删除（_watchdog_due 整段移除）。
+        #   现只保留事件驱动：无事件就一直按 IDLE_TICK_MS 空转检查，不做任何定时全量扫。
+        #   原文备份：backup\removed_watchdog_20261209.py（段4）
+        #
+        # v0.3.9b：唯一例外 —— 一个监听都没建起来时，没有任何人/任何事件能通知程序"出事了"，
+        #   连"扫不到"都发现不了，深扫永远不会被触发。所以这里只做低频探测，把 scan_fail
+        #   攒起来交给 _poll 的深扫分支；监听一旦建好，本条立即失效，不构成常驻兜底扫描。
+        if not _watchers and now - _last_scan_ts[0] >= NO_WATCH_POLL_MS / 1000.0:
+            logd("[唤醒] 无任何监听，低频探测一次（仅用于发现扫不到，非兜底）")
+            root.after(0, _poll)
+            return
+        if FALLBACK_SCAN_ENABLED and now - _last_scan_ts[0] >= FALLBACK_SCAN_SEC:
+            logd("[唤醒] 长时间无事件，执行兜底扫描（FALLBACK_SCAN_ENABLED=True）")
             root.after(0, _poll)
             return
         root.after(IDLE_TICK_MS, _wait_next)
@@ -10893,7 +11555,10 @@ def run_background(show_panel=False, want_hint=False):
         root.after(2000, _check_exit)   # 2000ms 足够，500ms 属无谓唤醒
 
     def _poll():
-        nonlocal empty_count, com_error_count, reset_cycle
+        nonlocal empty_count, com_error_count, reset_cycle, scan_fail
+
+        # v0.3.9b：取走后台深扫结论（retry 路径不经过 _wait_next，这里补一次 pump）
+        _reloc_pump()
 
         # ── 窗口预检: FindWindowW ~0ms ──
         wechat_hwnd = _wechat_window_handle()
@@ -10919,28 +11584,39 @@ def run_background(show_panel=False, want_hint=False):
             if _scan_cost >= 1.0:
                 logd("[慢轮] read_sessions %.2fs | 缓存: %s"
                      % (_scan_cost, "命中" if _last_cache_hit else "未命中(完整深搜)"))
-            if sessions is None:
-                com_error_count += 1
-                logd(f"[COM] 本轮无结果 ({com_error_count}/{MAX_COM_ERRORS})")
-                if com_error_count >= MAX_COM_ERRORS:
+            if not sessions:
+                # v0.3.9：None（COM 读不到）与 []（读不到会话）统一算一次「连续扫不到」，
+                # 不再分两套计数器——用户视角是同一个现象：弹不出通知。
+                scan_fail += 1
+                logd(f"[扫描] 连续 {scan_fail} 轮扫不到会话"
+                     f"（{'COM 无结果' if sessions is None else '会话列表为空'}）")
+                if scan_fail in _UIA_RECHECK_AT:
+                    # 只在连败到门槛才复核 gate。微信被风控重登会把 QAccessible 的
+                    # active 字节复位，表现就是控件树一直读不到，这里补一次重写。
+                    _kick_uia_gate(wechat_hwnd, force=True)
+                    logd(f"[gate] 连败 {scan_fail} 轮，强制复核一次")
+                if scan_fail == RELOC_AT:
+                    # v0.3.9b：轻量扫连不住 = 库可能被搬到别处（旧库残留/换盘/换账号目录）。
+                    # 只在这一刻、只在后台深扫一次，不当兜底、不做周期复核。
+                    _reloc_kick(f"连续 {scan_fail} 轮扫不到会话")
+                next_action = "retry"      # 失败后 2s 重扫（单轮深搜约 1.35s，5 轮≈16s）
+                if scan_fail >= MAX_COM_ERRORS:
                     reset_cycle += 1
-                    reset_uia(f"连续 {com_error_count} 轮无结果，第 {reset_cycle} 次重置")
-                    com_error_count = 0
+                    reset_uia(f"连续 {scan_fail} 轮扫不到会话，第 {reset_cycle} 次重置")
+                    scan_fail = 0
                     if reset_cycle >= 3:
                         # 原为 time.sleep(5) 阻塞主线程（弹窗/退出检测全停），改非阻塞退避
                         next_action = "backoff"
                         logd(f"[COM] 连续 {reset_cycle} 次重置，退避 {RESET_BACKOFF_MS}ms 后重试")
-                    else:
-                        next_action = "immediate"
-            elif not sessions:
-                empty_count += 1
-                if empty_count >= MAX_EMPTY_BEFORE_RESET:
-                    reset_uia(f"连续 {empty_count} 轮会话列表为空")
-                    empty_count = 0
             else:
                 reset_cycle = 0
                 empty_count = 0
                 com_error_count = 0
+                scan_fail = 0
+                # v0.3.9b：扫描恢复 → 重定位状态回 idle，下次故障还能再深扫一次
+                if _reloc["state"] != "idle":
+                    _reloc["state"] = "idle"
+                    logd("[重定位] 扫描已恢复正常，重定位状态复位")
                 # ── v0.2.8: 控件树可用 = 判定层已生效；告知 gate 线程免去无谓扫描，
                 # 并把「确实生效的地址」固化进缓存，下次启动零扫描 ──
                 _kick_uia_gate(wechat_hwnd, tree_ready=True)
@@ -10995,8 +11671,8 @@ def run_background(show_panel=False, want_hint=False):
                         # 普通弹窗渲染失败＝功能不可用，进 error.log 可追溯
                         _note_err(f"弹窗失败.普通 {title}", e)
                 # 写盘节流：内容与上次落盘相同则跳过；有变化只打脏标记，
-                # 由 _flush_records 合并写盘（紧凑格式，体积约为 indent=2 的一半）
-                _buf = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+                # 由 _flush_records 合并写盘（每会话一行，便于人工核对弹窗）
+                _buf = _dump_records(records)
                 if _buf != _last_saved[0]:
                     _mark_records_dirty(_buf)
         except Exception as e:
@@ -11006,7 +11682,11 @@ def run_background(show_panel=False, want_hint=False):
         if next_action == "backoff":
             # COM 连续重置后的非阻塞退避（不再 time.sleep 卡死主线程）
             _backoff_until[0] = time.time() + RESET_BACKOFF_MS / 1000.0
-        root.after(0, _poll if next_action == "immediate" else _wait_next)
+        if next_action == "retry":
+            # v0.3.9：扫不到会话时 2s 后直接重扫，不进 _wait_next 干等文件事件
+            root.after(FAIL_RETRY_MS, _poll)
+        else:
+            root.after(0, _poll if next_action == "immediate" else _wait_next)
 
     # ── 托盘图标 + 全局热键：由后台进程持有（独立线程，自带 Win32 消息循环）──
     try:

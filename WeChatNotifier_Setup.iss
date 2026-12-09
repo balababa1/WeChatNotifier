@@ -2,7 +2,7 @@
 ; AppId 一经发布必须永远固定，改动会导致覆盖安装识别不到旧路径，变成装出两份
 
 #define MyAppName "WeChatNotifier"
-#define MyAppVersion "0.3.9"
+#define MyAppVersion "0.3.10"
 #define MyAppExeName "WeChatNotifier.exe"
 #define MyAppPublisher "balababa1"
 #define SrcDir "dist\WeChatNotifier"
@@ -123,7 +123,8 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: files; Name: "{app}\WeChatNotifier*.exe"
 ; 旧版自启脚本（wscript + 写死版本号 exe）一并清掉，否则升级后开机仍会去跑它
 Type: files; Name: "{app}\data\start_hidden.vbs"
-; 5.1) 自动更新写入软件目录的安装日志（update.log），卸载时一并清除
+; 5.1) 软件目录下的日志兜底：旧版本自动更新会写 update.log（2026-12-09 已停写），
+;      这条只用于清旧版本遗留，新版本不再产生该文件
 Type: files; Name: "{app}\*.log"
 ; 6) 安装目录自身：data 已在上面整目录删除，此处仅在已空时才删 {app}
 Type: dirifempty; Name: "{app}"
