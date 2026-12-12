@@ -43,7 +43,7 @@ WX_AS_BAK_D   = DATA_DIR / "wechat_autostart_backup_files"
 # ── 常量 ──
 # 版本号单一真源：本地测试统一用 betaN 命名（beta1、beta2…），
 # 正式发版才改回 0.3.x 数字段。beta 标签不进 exe 版本资源（见 _is_beta_tag）。
-VERSION = "0.3.10"
+VERSION = "0.4.0"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
 # 远端版本清单（按序尝试，前一个连不上/超时/内容不合法才试下一个）：

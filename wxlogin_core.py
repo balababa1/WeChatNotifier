@@ -700,6 +700,74 @@ def _force_normal_priority(pid: int, prio_cls: int = 0x00000020) -> bool:
         return False
 
 
+MEMORY_PRIORITY_NORMAL = 5          # MEMORY_PRIORITY_NORMAL，5 即"正常"
+# PROCESS_INFORMATION_CLASS 枚举里 ProcessMemoryPriority 是 0，不是 5（5 是保留项）。
+PROCESS_MEMORY_PRIORITY_INFORMATION = 0
+MEMORY_PRIORITY_DELAY = 3.0         # 等微信自己初始化完再设，避免被它启动期自设覆盖
+
+
+def _set_memory_priority(pid: int, priority: int = MEMORY_PRIORITY_NORMAL) -> bool:
+    """把单个进程的内存优先级设回"正常"。
+
+    SetProcessInformation(ProcessMemoryPriorityInformation=5) + MEMORY_PRIORITY_INFORMATION。
+    只操调用方传入的这一个 pid，由调用方保证它是 Weixin.exe 主进程；不遍历、不动子进程。
+    内存优先级是运行时属性，进程重启即失效，所以只在拉起微信这一条路上设一次。
+    """
+    class _MEMORY_PRIORITY_INFORMATION(ctypes.Structure):
+        _fields_ = [("MemoryPriority", ctypes.c_ulong)]
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+        k32.SetProcessInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        # PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+        h = k32.OpenProcess(0x0200 | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            info = _MEMORY_PRIORITY_INFORMATION(int(priority))
+            return bool(k32.SetProcessInformation(
+                h, PROCESS_MEMORY_PRIORITY_INFORMATION,
+                ctypes.byref(info), ctypes.sizeof(info)))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _is_weixin_pid(pid: int) -> bool:
+    path = image_path(pid)
+    return bool(path) and os.path.basename(path).lower() in WEIXIN_NAMES
+
+
+def _deferred_memory_priority(pid: int, delay: float = MEMORY_PRIORITY_DELAY) -> None:
+    """拉起微信后延迟一次把内存优先级设回正常，只设一次，不复查、不轮询。
+
+    Popen 返回的 pid 一般不用于判断归属：先校验它仍是微信进程，若不是（微信启动器
+    自我重启换了 pid），回落到当前唯一的 weixin.exe 实例；此时微信尚未运行，唯一实例
+    就是刚拉起的那个。微信给渲染子进程设的优先级是它自己的策略，这里不碰。
+    """
+    def _work():
+        try:
+            time.sleep(max(0.0, delay))
+            target = int(pid)
+            if not _is_weixin_pid(target):
+                cands = sorted(weixin_pids())
+                target = cands[0] if cands else 0
+            if target:
+                _set_memory_priority(target)
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_work, name="wx-mem-priority", daemon=True).start()
+    except Exception:
+        pass
+
+
 def launch_weixin(exe: str) -> bool:
     if not exe or not os.path.isfile(exe):
         return False
@@ -714,6 +782,7 @@ def launch_weixin(exe: str) -> bool:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
         )
         _force_normal_priority(p.pid)   # 失败无所谓，任务级 Priority 才是主线
+        _deferred_memory_priority(p.pid)  # 内存优先级只设一次，失败同样无所谓
         return True
     except Exception:
         return False
