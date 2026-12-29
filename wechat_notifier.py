@@ -43,7 +43,7 @@ WX_AS_BAK_D   = DATA_DIR / "wechat_autostart_backup_files"
 # ── 常量 ──
 # 版本号单一真源：本地测试统一用 betaN 命名（beta1、beta2…），
 # 正式发版才改回 0.3.x 数字段。beta 标签不进 exe 版本资源（见 _is_beta_tag）。
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 GITHUB_URL   = "https://github.com/balababa1/WeChatNotifier"
 UPDATE_PAGE  = "https://pan.quark.cn/s/14de3441a9de"
 # 远端版本清单（按序尝试，前一个连不上/超时/内容不合法才试下一个）：
@@ -407,12 +407,82 @@ def _backup_settings(tag):
         return ""
 
 
+# ── 配置读写并发保护：全共享读句柄（含 FILE_SHARE_DELETE）+ 写端短锁 ──
+_SETTINGS_SAVE_LOCK = threading.RLock()
+_SETTINGS_PATCH_LOCK = threading.RLock()
+_SETTINGS_POLL_LOCK = threading.Lock()
+_SETTINGS_POLL_CACHE = {"full": None, "raw": None}
+
+_SETTINGS_K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_SETTINGS_K32.CreateFileW.restype = ctypes.c_void_p
+_SETTINGS_K32.CreateFileW.argtypes = [
+    ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+]
+_SETTINGS_K32.ReadFile.restype = ctypes.c_int
+_SETTINGS_K32.ReadFile.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
+]
+_SETTINGS_K32.CloseHandle.restype = ctypes.c_int
+_SETTINGS_K32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+
+def _read_text_shared(path):
+    """带 FILE_SHARE_READ|WRITE|DELETE(=7) 读取 settings.json。
+    读句柄存在期间绝不阻挡本进程或外部进程的 os.replace；返回 utf-8-sig 文本。"""
+    h = _SETTINGS_K32.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    invalid = ctypes.c_void_p(-1).value
+    if not h or h == invalid:
+        raise OSError(ctypes.get_last_error(), "CreateFileW failed")
+    buf = ctypes.create_string_buffer(65536)
+    chunks = []
+    try:
+        while True:
+            nread = ctypes.c_uint32(0)
+            if not _SETTINGS_K32.ReadFile(h, buf, 65536, ctypes.byref(nread), None):
+                raise OSError(ctypes.get_last_error(), "ReadFile failed")
+            if nread.value == 0:
+                break
+            chunks.append(buf.raw[:nread.value])
+    finally:
+        _SETTINGS_K32.CloseHandle(h)
+    return b"".join(chunks).decode("utf-8-sig")
+
+
+def _load_settings_polled(raw=False):
+    """仅供 _poll_flags / _check_exit / _TrayIcon._sync 三处周期轮询使用：
+    先用 os.stat 比对 (mtime_ns, size)，未变直接返回缓存浅拷贝（不打开文件、不解析 JSON）；
+    有变化则调原 load_settings / load_settings_raw 真读（含原修复/备份分支）。
+    轮询间隔保持原值，外部进程写入后下一次轮询即可发现；返回独立浅拷贝供调用方 pop。"""
+    key = "raw" if raw else "full"
+    with _SETTINGS_POLL_LOCK:
+        try:
+            st = os.stat(str(SETTINGS_FILE))
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        ent = _SETTINGS_POLL_CACHE.get(key)
+        if sig is not None and ent is not None and ent[0] == sig:
+            return dict(ent[1])
+    fresh = load_settings_raw() if raw else load_settings()
+    # 缓存键必须取「读之前」拍下的 sig。若在这里改用读完之后再 stat 得到的快照，
+    # 一旦读取期间文件被 os.replace 换掉，手里的旧内容就会被贴上新的 (mtime, size)，
+    # 之后每轮轮询都会命中这条陈旧缓存，外部写入的 panel_wake / exit_requested
+    # 会被静默吞掉且不能自愈。用读前 sig 则读取期间被改写必然导致下轮 miss 重读。
+    # sig 为 None（stat 失败、文件尚不存在）时不写缓存，避免文件重建后沿用空结果。
+    if sig is not None:
+        with _SETTINGS_POLL_LOCK:
+            _SETTINGS_POLL_CACHE[key] = (sig, dict(fresh))
+    return dict(fresh)
+
+
 def load_settings():
     """读配置；缺失字段补默认值（兼容旧版只有 shortcut/auto_start 的文件）。"""
     data = {}
     if SETTINGS_FILE.exists():
         try:
-            text = SETTINGS_FILE.read_text(encoding="utf-8-sig")
+            text = _read_text_shared(SETTINGS_FILE)
         except Exception as e:
             _note_err("load_settings.read", e)
             text = None
@@ -441,26 +511,27 @@ def load_settings():
 
 def save_settings(s):
     """原子写：先写 .tmp 再 os.replace，避免面板/后台同时写出现半截 JSON。
-
-    Windows 下 Python 的普通读句柄不带 FILE_SHARE_DELETE，后台每 2 秒巡读
-    settings.json、面板也在读，恰好撞上 os.replace 就会抛 WinError 5（拒绝
-    访问），设置写不进去。这里对 replace 做 20×50ms 重试，全部失败再回落到
-    直接覆盖写，保证设置一定落盘。
+    进程内读端已改用带 FILE_SHARE_DELETE 的共享句柄，不再阻挡 os.replace；
+    _SETTINGS_SAVE_LOCK 只串行化同一 .tmp 的「写入 + 替换」成对操作，
+    重试 sleep 放在锁外；缩短为 5×30ms（原版 20×50ms 最坏约 1s sleep 的 1/8），兜底直写也在锁内。
     """
     body = json.dumps(s, ensure_ascii=False, indent=2)
     tmp = SETTINGS_FILE.with_suffix(".json.tmp")
     last = None
-    for _ in range(20):
+    for attempt in range(5):
         try:
-            tmp.write_text(body, encoding="utf-8")
-            os.replace(str(tmp), str(SETTINGS_FILE))
-            return True
+            with _SETTINGS_SAVE_LOCK:
+                tmp.write_text(body, encoding="utf-8")
+                os.replace(str(tmp), str(SETTINGS_FILE))
+                return True
         except Exception as e:
             last = e
-            time.sleep(0.05)
+            if attempt < 4:
+                time.sleep(0.03)
     try:
-        SETTINGS_FILE.write_text(body, encoding="utf-8")
-        return True
+        with _SETTINGS_SAVE_LOCK:
+            SETTINGS_FILE.write_text(body, encoding="utf-8")
+            return True
     except Exception as e:
         last = e
     _note_err("save_settings", last)
@@ -476,19 +547,20 @@ def _patch_settings(**kw):
     v0.3.5a 护栏：若磁盘上的 json 已解析失败（用户手改写坏），本轮**不写盘**，
     只在内存里生效并记一条日志。否则会以空基线覆盖掉用户手写的全部字段。
     """
-    for _ in range(3):
-        s = load_settings_raw()
-        if _SETTINGS_BROKEN[0]:
-            _SETTINGS_MEM.update(kw)
-            log(f"[配置] settings.json 解析失败，本次不写盘（已备份原文）；内存生效: {sorted(kw)}")
-            return load_settings()
-        s.update(kw)
-        if save_settings(s):
-            chk = load_settings()
-            if all(chk.get(k) == v for k, v in kw.items()):
-                return chk
-        time.sleep(0.1)
-    return load_settings()
+    with _SETTINGS_PATCH_LOCK:
+        for _ in range(2):
+            s = load_settings_raw()
+            if _SETTINGS_BROKEN[0]:
+                _SETTINGS_MEM.update(kw)
+                log(f"[配置] settings.json 解析失败，本次不写盘（已备份原文）；内存生效: {sorted(kw)}")
+                return load_settings()
+            s.update(kw)
+            if save_settings(s):
+                chk = load_settings()
+                if all(chk.get(k) == v for k, v in kw.items()):
+                    return chk
+            time.sleep(0.1)
+        return load_settings()
 
 
 def get_duration_sec():
@@ -515,7 +587,7 @@ def load_settings_raw():
         _SETTINGS_BROKEN[0] = False
         return {}
     try:
-        text = SETTINGS_FILE.read_text(encoding="utf-8-sig")
+        text = _read_text_shared(SETTINGS_FILE)
     except Exception as e:
         _note_err("load_settings_raw.read", e)
         _SETTINGS_BROKEN[0] = True
@@ -1313,6 +1385,117 @@ def _activate_wechat_focus():
     return False
 
 
+# ── 点击弹窗调起微信：主线程只派发，原顺序激活在 worker 线程执行 ──
+_ACT_U32 = ctypes.WinDLL("user32", use_last_error=True)
+_ACT_K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_ACT_U32.GetForegroundWindow.restype = ctypes.c_void_p
+_ACT_U32.GetForegroundWindow.argtypes = []
+_ACT_U32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+_ACT_U32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_ACT_U32.ShowWindow.restype = ctypes.c_int
+_ACT_U32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_ACT_U32.SetForegroundWindow.restype = ctypes.c_int
+_ACT_U32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+_ACT_U32.BringWindowToTop.restype = ctypes.c_int
+_ACT_U32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+from ctypes import wintypes as _ACT_WT
+_ACT_U32.PeekMessageW.restype = ctypes.c_int
+_ACT_U32.PeekMessageW.argtypes = [
+    ctypes.POINTER(_ACT_WT.MSG), ctypes.c_void_p,
+    _ACT_WT.UINT, _ACT_WT.UINT, _ACT_WT.UINT,
+]
+_ACT_U32.AttachThreadInput.restype = ctypes.c_int
+_ACT_U32.AttachThreadInput.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
+_ACT_K32.GetCurrentThreadId.restype = ctypes.c_uint32
+_ACT_K32.GetCurrentThreadId.argtypes = []
+
+_ACT_LOCK = threading.Lock()
+_ACT_STATE = {"last_ts": 0.0, "busy_until": 0.0, "gen": 0}
+
+
+def _activate_wechat_worker(my_gen):
+    try:
+        hwnd = _wechat_main_hwnd()
+        if not hwnd:
+            return False
+        u = _ACT_U32
+        # 先给 worker 线程创建消息队列（PM_NOREMOVE=0），否则 AttachThreadInput 会失败
+        try:
+            msg = _ACT_WT.MSG()
+            u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        except Exception:
+            pass
+        my_tid = int(_ACT_K32.GetCurrentThreadId() or 0)
+        attached = []
+        try:
+            fg_hwnd = u.GetForegroundWindow()
+            tids = []
+            if fg_hwnd:
+                tids.append(int(u.GetWindowThreadProcessId(ctypes.c_void_p(fg_hwnd), None) or 0))
+            tids.append(int(u.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), None) or 0))
+            for tid in tids:
+                if tid and tid != my_tid and tid not in attached:
+                    try:
+                        if u.AttachThreadInput(my_tid, tid, 1):
+                            attached.append(tid)
+                    except Exception:
+                        pass
+            u.ShowWindow(ctypes.c_void_p(hwnd), 9)      # SW_RESTORE：与原版同参数同顺序
+            ok = bool(u.SetForegroundWindow(ctypes.c_void_p(hwnd)))
+            if not ok:
+                try:
+                    u.BringWindowToTop(ctypes.c_void_p(hwnd))
+                    ok = bool(u.SetForegroundWindow(ctypes.c_void_p(hwnd)))
+                except Exception:
+                    pass
+            return ok
+        finally:
+            for tid in reversed(attached):
+                try:
+                    u.AttachThreadInput(my_tid, tid, 0)
+                except Exception:
+                    pass
+    except Exception as e:
+        _note_err("_activate_wechat_worker", e)
+        return False
+    finally:
+        with _ACT_LOCK:
+            if _ACT_STATE["gen"] == my_gen:
+                _ACT_STATE["busy_until"] = 0.0
+
+
+def _request_wechat_activate():
+    """主线程调用：只做本地前台预检 + 自愈单飞/防抖，然后开后台线程发原版激活指令。"""
+    try:
+        hwnd = _wechat_main_hwnd()
+        if hwnd:
+            fg = _ACT_U32.GetForegroundWindow()
+            if int(fg or 0) == int(hwnd):
+                return False       # 微信主窗已在前台，无需重复发指令
+    except Exception:
+        pass
+    now = time.monotonic()
+    with _ACT_LOCK:
+        if now - _ACT_STATE["last_ts"] < 1.5:
+            return False
+        if now < _ACT_STATE["busy_until"]:
+            return False           # 单飞占用中（15s 自动过期，绝不永久锁死）
+        _ACT_STATE["last_ts"] = now
+        _ACT_STATE["busy_until"] = now + 15.0
+        _ACT_STATE["gen"] += 1
+        my_gen = _ACT_STATE["gen"]
+    try:
+        th = threading.Thread(target=_activate_wechat_worker, args=(my_gen,), daemon=True)
+        th.start()
+    except Exception:
+        with _ACT_LOCK:
+            if _ACT_STATE["gen"] == my_gen:
+                _ACT_STATE["busy_until"] = 0.0
+        return False
+    return True
+
+
+
 # ══════════════════════════════════════════════════════════════════
 #                       Toast 弹窗系统
 # ══════════════════════════════════════════════════════════════════
@@ -1323,8 +1506,30 @@ _SS = 6                        # 超采样倍率（v0.3.5beta2 由 4 提到 6：
                                # 4x 只有 16 个样本/像素，1px 黑描边在 28px 圆角上
                                # 只剩十几级灰度台阶，放大看就是明显阶梯锯齿）
 _bg_cache = {}                 # (kind, w, h) -> RGBA Image（静态底图缓存）
-_text_cache = {}               # (kind, w, h, title, body) -> RGBA Image（文字层缓存）
+from collections import OrderedDict as _OrderedDict
+_text_cache = _OrderedDict()     # (kind, w, h, title, body, ...) -> RGBA Image（LRU 缓存）
 _TEXT_CACHE_MAX = 128
+_TC_LOCK = threading.RLock()
+
+
+def _tc_get(key):
+    with _TC_LOCK:
+        v = _text_cache.get(key)
+        if v is not None:
+            try:
+                _text_cache.move_to_end(key)
+            except KeyError:
+                pass
+        return v
+
+
+def _tc_put(key, val):
+    with _TC_LOCK:
+        if key in _text_cache:
+            _text_cache.move_to_end(key)
+        _text_cache[key] = val
+        while len(_text_cache) > _TEXT_CACHE_MAX:
+            _text_cache.popitem(last=False)
 _font_cache = {}
 _FONT_CANDIDATES = {
     "normal": ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyh.ttf"),
@@ -1753,7 +1958,7 @@ def _render_toast_text(w, h, s, title, body, ink=None, ink_set=None):
     key = ("nt_txt", w, h, title, body,
            (tuple(ink) if ink else None),
            (tuple(tuple(c) for c in ink_set) if ink_set else None))
-    cached = _text_cache.get(key)
+    cached = _tc_get(key)
     if cached is not None:
         return cached
     from PIL import Image, ImageDraw, ImageFilter
@@ -1815,9 +2020,7 @@ def _render_toast_text(w, h, s, title, body, ink=None, ink_set=None):
         _draw_text_mixed(d, x, y, txt, fnt, fill, anchor)
 
     img = img.resize((CW, CH), Image.LANCZOS)
-    if len(_text_cache) > _TEXT_CACHE_MAX:
-        _text_cache.clear()
-    _text_cache[key] = img
+    _tc_put(key, img)
     return img
 
 
@@ -1909,7 +2112,7 @@ def _render_redpacket_bg(w, h, s):
 def _render_redpacket_text(w, h, s, title, body):
     """红包文字层（画布尺寸，内容区偏移 P），标题/正文分列「開」钮右侧"""
     key = ("rp_txt", w, h, title, body)
-    cached = _text_cache.get(key)
+    cached = _tc_get(key)
     if cached is not None:
         return cached
     from PIL import Image, ImageDraw, ImageFilter
@@ -1947,9 +2150,7 @@ def _render_redpacket_text(w, h, s, title, body):
         _draw_text_mixed(d, x, y, txt, fnt, fill, anchor)
 
     img = img.resize((CW, CH), Image.LANCZOS)
-    if len(_text_cache) > _TEXT_CACHE_MAX:
-        _text_cache.clear()
-    _text_cache[key] = img
+    _tc_put(key, img)
     return img
 
 
@@ -2317,6 +2518,30 @@ def _place_toast(t, x, y, w, h):
         pass
 
 
+def _sweep_expired_toasts(root):
+    """清掉到期时间已过、但因主线程繁忙尚未执行 after(close) 的旧弹窗。
+    正常机 after 准点触发，基本扫不到；不设置数量上限、不关未到期弹窗。
+    批量 destroy（幂等，旧 after 稍后触发 close 也安全）后只重建一次列表，
+    不做逐窗重排，紧随其后的新窗 _reflow_toasts 会统一摆放剩余弹窗。"""
+    try:
+        cur = getattr(root, "active_toasts", None)
+        if not cur:
+            return
+        now = time.monotonic()
+        dead = [w for w in cur
+                if getattr(w, "_expire_ts", 0.0) and now > w._expire_ts]
+        if not dead:
+            return
+        for w in dead:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        root.active_toasts = [w for w in root.active_toasts if _toast_alive(w)]
+    except Exception:
+        pass
+
+
 def _reflow_toasts(keep, x, base_y, offset, P, CW, CH):
     """把已有弹窗按「新窗将占最底部」整体上移一格。
 
@@ -2421,7 +2646,7 @@ HINT_BOTTOM_OFF = 60                                  # 距屏幕底部（与消
 def _render_hint_text(w, h, s):
     """提醒弹窗文字层：顶部小标签 + 两行正文 + 右下角浅字「(点击关闭)」，带柔和投影"""
     key = ("nt_hint", w, h)
-    cached = _text_cache.get(key)
+    cached = _tc_get(key)
     if cached is not None:
         return cached
     from PIL import Image, ImageDraw, ImageFilter
@@ -2452,9 +2677,7 @@ def _render_hint_text(w, h, s):
     for (x, y, txt, fnt, fill, anchor) in items:
         _draw_text_mixed(d, x, y, txt, fnt, fill, anchor)
     img = img.resize((CW, CH), Image.LANCZOS)
-    if len(_text_cache) > _TEXT_CACHE_MAX:
-        _text_cache.clear()
-    _text_cache[key] = img
+    _tc_put(key, img)
     return img
 
 
@@ -2549,7 +2772,7 @@ def _show_toast(root, title, body, color=None, alpha=None):
 
     if not hasattr(root, "active_toasts"):
         root.active_toasts = []
-
+    _sweep_expired_toasts(root)
     root.active_toasts = [w for w in root.active_toasts if _toast_alive(w)]
 
     x = screen_w - nw - margin
@@ -2613,16 +2836,18 @@ def _show_toast(root, title, body, color=None, alpha=None):
                 _place_toast(existing, x - P, new_y - P, CW, CH)
 
     def on_click(e=None):
-        _activate_wechat_focus()
         close()
+        _request_wechat_activate()
 
     try:
         tw.win.bind("<Button-1>", on_click)
     except Exception:
         pass
 
+    dur_ms = get_duration_ms()
+    tw._expire_ts = time.monotonic() + dur_ms / 1000.0
     root.active_toasts.append(tw)
-    tw.win.after(get_duration_ms(), close)
+    tw.win.after(dur_ms, close)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2704,6 +2929,7 @@ def _show_redpacket_toast(root, title, body):
 
     if not hasattr(root, "active_toasts"):
         root.active_toasts = []
+    _sweep_expired_toasts(root)
     root.active_toasts = [w for w in root.active_toasts if _toast_alive(w)]
 
     P = int(GLASS_PAD * s)                    # 画布外扩（阴影溢出空间）
@@ -2736,16 +2962,18 @@ def _show_redpacket_toast(root, title, body):
             root.active_toasts = [w for w in root.active_toasts if _toast_alive(w)]
 
     def on_click(e=None):
-        _activate_wechat_focus()
         close()
+        _request_wechat_activate()
 
     try:
         tw.win.bind("<Button-1>", on_click)
     except Exception:
         pass
 
+    dur_ms = get_duration_ms()
+    tw._expire_ts = time.monotonic() + dur_ms / 1000.0
     root.active_toasts.append(tw)
-    tw.win.after(get_duration_ms(), close)
+    tw.win.after(dur_ms, close)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -3463,6 +3691,114 @@ def reset_uia(reason=""):
     except Exception as e:
         logd(f"[COM] CoInitialize 异常: {e!r}")
 
+# ── UIA 专用单线程执行器：所有 uiautomation / _cached_table / COM 调用收敛到单线程 ──
+import queue as _uia_queue_mod
+
+_UIA_EXEC = {
+    "q": _uia_queue_mod.Queue(),
+    "lock": threading.Lock(),
+    "thread": None,
+    "poll_queued": False,
+}
+
+
+def _uia_exec_loop(q):
+    # 只初始化一次 COM（InitializeUIAutomationInCurrentThread 内部即 comtypes.CoInitializeEx()），
+    # 与 reset 分支里 reset_uia 自带的成对 CoUninitialize/CoInitialize 配合，线程 COM 引用计数恒为 1。
+    try:
+        import uiautomation as auto
+        if hasattr(auto, "InitializeUIAutomationInCurrentThread"):
+            auto.InitializeUIAutomationInCurrentThread()
+        else:
+            import pythoncom
+            pythoncom.CoInitialize()
+    except Exception as e:
+        _note_err("uia_exec.init_uia", e)
+
+    while True:
+        item = q.get()
+        kind = item[0]
+        try:
+            if kind == "poll":
+                with _UIA_EXEC["lock"]:
+                    _UIA_EXEC["poll_queued"] = False
+                _, root, hwnd, cb = item
+                t0 = time.time()
+                sessions, err = None, None
+                try:
+                    sessions = read_sessions(hwnd)
+                except Exception as e:
+                    err = e
+                cost = time.time() - t0
+                hit = bool(globals().get("_last_cache_hit", False))
+                try:
+                    root.after(0, cb, hwnd, sessions, err, cost, hit)
+                except Exception:
+                    pass
+            elif kind == "probe":
+                _, hwnd, ev, box = item
+                try:
+                    box["sessions"] = read_sessions(hwnd)
+                except Exception as e:
+                    box["err"] = e
+                finally:
+                    ev.set()
+            elif kind == "reset":
+                try:
+                    # reset_uia 内部已自带 CoUninitialize/CoInitialize 成对调用并清空 _cached_table，
+                    # 净 COM 计数不变；此处不再重复调用 InitializeUIAutomationInCurrentThread 以免计数 +1 泄漏。
+                    reset_uia(item[1])
+                except Exception as e:
+                    _note_err("uia_exec.reset", e)
+        except Exception as e:
+            _note_err("uia_exec.loop", e)
+
+
+def _uia_exec_ensure():
+    with _UIA_EXEC["lock"]:
+        th = _UIA_EXEC["thread"]
+        if th is not None and th.is_alive():
+            return
+        th = threading.Thread(target=_uia_exec_loop, args=(_UIA_EXEC["q"],),
+                              name="uia-exec", daemon=True)
+        _UIA_EXEC["thread"] = th
+        th.start()
+
+
+def _uia_submit_poll(root, hwnd, cb):
+    """提交一轮普通扫描：最多 1 个在跑 + 1 个已排队；已有排队 poll 时合并本次请求。
+    排队/在跑的 poll 完成后都会回投 cb（_finish_poll）负责排下一轮，_poll 链不会断。"""
+    _uia_exec_ensure()
+    with _UIA_EXEC["lock"]:
+        if _UIA_EXEC["poll_queued"]:
+            return False
+        _UIA_EXEC["poll_queued"] = True
+    try:
+        _UIA_EXEC["q"].put(("poll", root, hwnd, cb))
+    except Exception:
+        with _UIA_EXEC["lock"]:
+            _UIA_EXEC["poll_queued"] = False
+        return False
+    return True
+
+
+def _uia_submit_reset(reason):
+    _uia_exec_ensure()
+    _UIA_EXEC["q"].put(("reset", reason))
+
+
+def _uia_probe_once(hwnd, timeout=5.0):
+    """供 _probe_uia_ready 的后台线程调用：投递到 UIA 线程实探，Event 等待结果。"""
+    _uia_exec_ensure()
+    ev = threading.Event()
+    box = {}
+    _UIA_EXEC["q"].put(("probe", hwnd, ev, box))
+    if not ev.wait(timeout):
+        return None
+    if box.get("err") is not None:
+        raise box["err"]
+    return box.get("sessions")
+
 
 # ══════════════════════════════════════════════════════════════════
 #              文件事件唤醒（方案A：监听微信数据库目录）
@@ -3686,7 +4022,7 @@ def _probe_uia_ready():
         if _d > 0:
             time.sleep(_d)
         try:
-            _s = read_sessions(hwnd)
+            _s = _uia_probe_once(hwnd, timeout=5.0)
         except Exception as e:
             _last = str(e)
             _note_err("_probe_uia_ready.read", e)
@@ -8714,7 +9050,7 @@ def _clear_warm_caches(keep=None):
     return freed
 
 
-def _release_warm_blobs(reason=""):
+def _release_warm_blobs(reason="", defer_gc=False):
     """beta18：分层释放——只清弹窗类大块预热产物，**保留面板自身的静态层缓存**。
 
     预热只往模块级缓存里填东西（见 _warm_plan），面板隐藏时若不清，这些图会一直
@@ -8760,10 +9096,11 @@ def _release_warm_blobs(reason=""):
         _PANEL_WARM["timer"] = None
     except Exception as e:
         _note_err("_release_warm_blobs.state", e)
-    try:
-        gc.collect()
-    except Exception:
-        pass
+    if not defer_gc:
+        try:
+            gc.collect()
+        except Exception:
+            pass
     kept = list(_WARM_KEPT_LAST)
     if freed or kept:
         log("[面板] 释放预热缓存（%s）：清 %s；留 %s"
@@ -9084,17 +9421,30 @@ class _ControlPanel(object):
                 w.destroy()       # DeleteObject(hbmp)×2 + DeleteDC×2 + Toplevel.destroy
             except Exception as e:
                 _note_err("_ControlPanel._release_visual", e)
-        try:
-            gc.collect()
-        except Exception:
-            pass
         # beta17：预热产物（面板静态层 / 各尺寸弹窗底板 / 静态底图 / 文字层）也随面板
         #   一起释放，不再常驻到进程结束；字体与 theme token 这类小对象保留，
         #   二次 show() 时缓存 miss 走惰性重建（不报错、不空白）。
         try:
-            _release_warm_blobs("hide")
+            _release_warm_blobs("hide", defer_gc=True)
         except Exception as e:
             _note_err("_ControlPanel._release_visual.warm", e)
+        # 缓存全部释放完后，把两次全堆 GC 合并为一次延后到 500ms 后执行；
+        # 若 500ms 内重新打开面板（_released=False 或窗口已活）则跳过。
+        try:
+            old_tid = getattr(self, "_gc_timer", None)
+            if old_tid is not None:
+                self.root.after_cancel(old_tid)
+            def _gc_later():
+                self._gc_timer = None
+                try:
+                    if self._released and not self._alive():
+                        import gc
+                        gc.collect()
+                except Exception:
+                    pass
+            self._gc_timer = self.root.after(500, _gc_later)
+        except Exception:
+            pass
 
     def _rebuild(self):
         """隐藏期窗口已释放：按需重建底板 + 控件层 + 分层窗口，并做一次全量重绘。"""
@@ -10552,7 +10902,9 @@ class _ControlPanel(object):
         global _trim_pending
         if not _trim_pending:
             _trim_pending = True
-            threading.Timer(4.0, _trim_set_workingset).start()
+            t = threading.Timer(4.0, _trim_set_workingset)
+            t.daemon = True
+            t.start()
 
     def show(self):
         self._hidden_by_user = False
@@ -10593,7 +10945,7 @@ class _ControlPanel(object):
     def _poll_flags(self):
         """轮询 settings.json：后台退出、被唤醒、面板开关被托盘改动等。"""
         try:
-            s = load_settings()
+            s = _load_settings_polled()
             if s.get("panel_quit"):
                 log("[面板] 后台已退出，面板随之关闭")
                 self._close_silent()
@@ -11119,7 +11471,7 @@ class _TrayIcon(object):
     def _sync(self):
         """按 settings.json 同步图标显示与全局热键（面板改动后这里生效）。"""
         try:
-            s = load_settings()
+            s = _load_settings_polled()
         except Exception as e:
             _note_err("_TrayIcon._sync", e)
             return
@@ -11498,23 +11850,37 @@ def run_background(show_panel=False, want_hint=False):
         logd(f"[唤醒] 触发扫描（合并 {cnt} 次事件，样本 {sample}）")
         return True
 
+    _chain_seq = [0]
+
+    def _chain_after(ms, fn):
+        """单链代次门：每次排下一轮序号 +1，只有最新代次的回调才真正执行。
+        若并发投递的两轮扫描先后回投 _finish_poll，旧分支的排程会被新分支作废，
+        保证 _wait_next/_poll 永远严格只有一条自排程链，不会因 UIA 异步化分叉叠加。"""
+        _chain_seq[0] += 1
+        gen = _chain_seq[0]
+        def _fire():
+            if gen != _chain_seq[0]:
+                return
+            fn()
+        return root.after(ms, _fire)
+
     def _wait_next():
         """空闲等待: 有事件→扫; 事件后跟进 burst; 其余时间纯空转，不做兜底扫描"""
         now = time.time()
         # v0.3.9b：先取走后台深扫结论（可能刚重建好监听）
         _reloc_pump()
         if now < _backoff_until[0]:
-            root.after(int((_backoff_until[0] - now) * 1000) + 10, _wait_next)
+            _chain_after(int((_backoff_until[0] - now) * 1000) + 10, _wait_next)
             return
         # v0.3.9：成功态的周期复核（旧 A）与事件复核（旧 B1）已删除。
         # 这里只保留纯内存的"该不该扫"判断，不再为 gate 取窗口、读字节。
         if _consume_wake():
             _burst_left[0] = BURST_SCANS
-            root.after(0, _poll)
+            _chain_after(0, _poll)
             return
         if _burst_left[0] > 0:
             _burst_left[0] -= 1
-            root.after(BURST_GAP_MS, _poll)
+            _chain_after(BURST_GAP_MS, _poll)
             return
         # 【已删除·兜底逻辑】原"监听不健康 → 健康兜底扫描"分支已删除（_watchdog_due 整段移除）。
         #   现只保留事件驱动：无事件就一直按 IDLE_TICK_MS 空转检查，不做任何定时全量扫。
@@ -11525,20 +11891,20 @@ def run_background(show_panel=False, want_hint=False):
         #   攒起来交给 _poll 的深扫分支；监听一旦建好，本条立即失效，不构成常驻兜底扫描。
         if not _watchers and now - _last_scan_ts[0] >= NO_WATCH_POLL_MS / 1000.0:
             logd("[唤醒] 无任何监听，低频探测一次（仅用于发现扫不到，非兜底）")
-            root.after(0, _poll)
+            _chain_after(0, _poll)
             return
         if FALLBACK_SCAN_ENABLED and now - _last_scan_ts[0] >= FALLBACK_SCAN_SEC:
             logd("[唤醒] 长时间无事件，执行兜底扫描（FALLBACK_SCAN_ENABLED=True）")
-            root.after(0, _poll)
+            _chain_after(0, _poll)
             return
-        root.after(IDLE_TICK_MS, _wait_next)
+        _chain_after(IDLE_TICK_MS, _wait_next)
 
     def _check_exit():
         try:
             # v0.3.5a：改走 load_settings_raw（容错解析）+ save_settings（原子替换）。
             # 旧写法直接 json.loads 原文再 write_text 整份覆盖：既非原子，
             # 又在用户手写改坏 JSON 时静默失联（退出标记永远读不到，托盘退出无效）。
-            s = load_settings_raw()
+            s = _load_settings_polled(raw=True)
             if s.get("exit_requested"):
                 s.pop("exit_requested", None)
                 if save_settings(s):
@@ -11565,25 +11931,27 @@ def run_background(show_panel=False, want_hint=False):
         if not wechat_hwnd:
             _last_scan_ts[0] = time.time()
             _burst_left[0] = 0
-            root.after(NO_WECHAT_GAP_MS, _wait_next)   # 微信未运行: 低频探测，不空转
+            _chain_after(NO_WECHAT_GAP_MS, _wait_next)   # 微信未运行: 低频探测，不空转
             return
 
         # ── v0.2.8: 抓到 weixin.exe 就判定 gate（后台线程，非阻塞）──
         # 值已是 1 则什么都不做；不为 1 才走修改流程。判定不影响本轮抓取节奏。
         _kick_uia_gate(wechat_hwnd)
 
+        # 主线程不执行 UIA 扫描：投递给 UIA 专用串行线程，完成后 root.after 回主线程处理。
+        # 若已有排队中的 poll 被合并，由那个 poll 的结果统一触发 _finish_poll 排下一轮。
+        _uia_submit_poll(root, wechat_hwnd, _finish_poll)
+
+    def _finish_poll(wechat_hwnd, sessions, scan_err, scan_cost, cache_hit):
+        nonlocal empty_count, com_error_count, reset_cycle, scan_fail
         # 本轮结束后的调度方式: normal(等下一次文件事件) / immediate(立即重扫) / backoff(COM 退避)
         next_action = "normal"
-
         try:
-            _scan_t0 = time.time()
-            sessions = read_sessions(wechat_hwnd)
-            _scan_cost = time.time() - _scan_t0
-            # 慢轮观测：走缓存快路径时单轮约 0.4-0.6s，不产生日志；
-            # 出现该日志即说明本轮走了完整深搜（首次建缓存 / UI 重建 / 缓存失效）。
-            if _scan_cost >= 1.0:
+            if scan_err is not None:
+                raise scan_err
+            if scan_cost >= 1.0:
                 logd("[慢轮] read_sessions %.2fs | 缓存: %s"
-                     % (_scan_cost, "命中" if _last_cache_hit else "未命中(完整深搜)"))
+                     % (scan_cost, "命中" if cache_hit else "未命中(完整深搜)"))
             if not sessions:
                 # v0.3.9：None（COM 读不到）与 []（读不到会话）统一算一次「连续扫不到」，
                 # 不再分两套计数器——用户视角是同一个现象：弹不出通知。
@@ -11602,7 +11970,7 @@ def run_background(show_panel=False, want_hint=False):
                 next_action = "retry"      # 失败后 2s 重扫（单轮深搜约 1.35s，5 轮≈16s）
                 if scan_fail >= MAX_COM_ERRORS:
                     reset_cycle += 1
-                    reset_uia(f"连续 {scan_fail} 轮扫不到会话，第 {reset_cycle} 次重置")
+                    _uia_submit_reset(f"连续 {scan_fail} 轮扫不到会话，第 {reset_cycle} 次重置")
                     scan_fail = 0
                     if reset_cycle >= 3:
                         # 原为 time.sleep(5) 阻塞主线程（弹窗/退出检测全停），改非阻塞退避
@@ -11677,16 +12045,16 @@ def run_background(show_panel=False, want_hint=False):
                     _mark_records_dirty(_buf)
         except Exception as e:
             logd(f"[_poll] 未捕获异常: {e!r}")
-
         _last_scan_ts[0] = time.time()
         if next_action == "backoff":
-            # COM 连续重置后的非阻塞退避（不再 time.sleep 卡死主线程）
             _backoff_until[0] = time.time() + RESET_BACKOFF_MS / 1000.0
-        if next_action == "retry":
-            # v0.3.9：扫不到会话时 2s 后直接重扫，不进 _wait_next 干等文件事件
-            root.after(FAIL_RETRY_MS, _poll)
-        else:
-            root.after(0, _poll if next_action == "immediate" else _wait_next)
+        try:
+            if next_action == "retry":
+                _chain_after(FAIL_RETRY_MS, _poll)
+            else:
+                _chain_after(0, _poll if next_action == "immediate" else _wait_next)
+        except Exception:
+            pass
 
     # ── 托盘图标 + 全局热键：由后台进程持有（独立线程，自带 Win32 消息循环）──
     try:
@@ -11802,6 +12170,7 @@ def run_background(show_panel=False, want_hint=False):
     if hwnd_console:
         ctypes.windll.user32.ShowWindow(hwnd_console, 0)
 
+    _uia_exec_ensure()          # 提前建好 UIA 专用线程并完成其 CoInitialize
     root.mainloop()
 
     # ── 退出收尾 ──
