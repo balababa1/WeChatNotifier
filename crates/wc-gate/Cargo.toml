@@ -1,0 +1,20 @@
+[package]
+name = "wc-gate"
+version = "1.0.0"
+edition = "2021"
+description = "微信 Accessibility gate 内存扫描与门控（替代 wechat_uia.py / wx_uia_gate.py 的定位与读写部分）"
+license-file = "../../LICENSE"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
+rayon = "1.12.0"
+memchr = "2.8.4"
+memmap2 = "0.9.12"
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+] }

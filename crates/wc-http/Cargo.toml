@@ -1,0 +1,13 @@
+[package]
+name = "wc-http"
+version = "1.0.0"
+edition = "2021"
+description = "WeChatNotifier WinHTTP client (replacement for winhttp_get.py)"
+license-file = "../../LICENSE"
+
+[dependencies]
+wc-common = { path = "../wc-common" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+] }

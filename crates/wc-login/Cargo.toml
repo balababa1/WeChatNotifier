@@ -1,0 +1,18 @@
+[package]
+name = "wc-login"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+description = "微信自动登录（Rust 版，逐函数移植自 wxlogin_core.py）"
+license-file = "../../LICENSE"
+
+[dependencies]
+wc-gate = { path = "../wc-gate" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+] }

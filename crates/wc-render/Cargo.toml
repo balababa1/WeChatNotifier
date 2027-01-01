@@ -1,0 +1,37 @@
+[package]
+name = "wc-render"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+description = "WeChatNotifier 渲染层：软件光栅化基座 + FreeType 同源文字 + toast 静态层"
+license-file = "../../LICENSE"
+
+[dependencies]
+ab_glyph = "0.2"
+windows-core = "0.101"
+png = "0.17"
+windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
+
+[[bin]]
+name = "render-toast"
+path = "src/bin/render_toast.rs"
+
+[[bin]]
+name = "diff-png"
+path = "src/bin/diff_png.rs"
+
+[[bin]]
+name = "render-panel"
+path = "src/bin/render_panel.rs"

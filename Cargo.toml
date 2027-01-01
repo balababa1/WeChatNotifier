@@ -1,0 +1,51 @@
+[package]
+name = "wechat-notifier"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+build = "build.rs"
+description = "WeChatNotifier / WeChatAutoLogin - Rust rewrite"
+license-file = "LICENSE"
+
+[[bin]]
+name = "WeChatNotifier"
+path = "src/main.rs"
+
+[dependencies]
+wc-common = { path = "crates/wc-common" }
+wc-tray = { path = "crates/wc-tray" }
+wc-login = { path = "crates/wc-login" }
+wc-http = { path = "crates/wc-http" }
+wc-gate = { path = "crates/wc-gate" }
+wc-uia = { path = "crates/wc-uia" }
+wc-render = { path = "crates/wc-render" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+windows = { workspace = true }
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[workspace]
+members = [
+    "crates/wc-common",
+    "crates/wc-tray",
+    "crates/wc-http",
+    "crates/wc-gate",
+    "crates/wc-uia",
+    "crates/wc-login",
+    "crates/wc-render",
+]
+
+[workspace.dependencies]
+windows = { version = "0.101.0", features = [] }
+wc-common = { path = "crates/wc-common" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# 必须为 unwind：uia_mon 依赖 catch_unwind + UiaAliveGuard 隔离单轮 UIA 异常并自动恢复，
+# abort 会让任何线程 panic 直接杀掉整个常驻进程（且无额外运行期开销）。
+panic = "unwind"
+strip = "symbols"

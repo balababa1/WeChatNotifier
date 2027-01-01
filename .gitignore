@@ -1,0 +1,30 @@
+﻿# Rust
+target/
+*.pdb
+
+# 构建与安装日志
+*.log
+*.err
+
+# 运行数据（日志、PID 文件、个人配置等不入库）
+data/*
+!data/wechat_new.ico
+!data/notify.wav
+!data/settings.example.json
+
+# 本地备份与临时产物
+_backup/
+backup/
+output/
+旧源码备份/
+*.bak_*
+*.bak_orig
+
+# 安装包只走 Release 资产，不入库（本地保留）
+release/*.exe
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
